@@ -1,5 +1,9 @@
 # Vokl
 
+<p align="center">
+  <img src="docs/vokl-icon.png" width="180" alt="Vokl app icon" />
+</p>
+
 > Vokl began as a fork of [OpenSuperWhisper](https://github.com/Starmel/OpenSuperWhisper) by Starmel. OpenSuperWhisper provided the local recording and transcription foundation that made this project possible. Vokl retains its Git history and MIT license, and I’m grateful for the original work.
 
 Vokl is my take on Mac dictation: speak naturally, see the words form while you talk, and let the Mac clean up the rough edges before the text lands in whatever app you are using.
