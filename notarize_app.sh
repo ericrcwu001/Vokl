@@ -2,13 +2,18 @@
 set -e
 
 # === Configuration Variables ===
-APP_NAME="OpenSuperWhisper"                                   
-APP_PATH="./build/Build/Products/Release/OpenSuperWhisper.app"                        
-ZIP_PATH="./build/OpenSuperWhisper.zip"                        
-BUNDLE_ID="ru.starmel.OpenSuperWhisper"                       
-KEYCHAIN_PROFILE="Slava"
+APP_NAME="Vokl"
+APP_PATH="./build/Build/Products/Release/Vokl.app"
+ZIP_PATH="./build/Vokl.zip"
+BUNDLE_ID="ru.starmel.Vokl"
+KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
 CODE_SIGN_IDENTITY="${1}"
-DEVELOPMENT_TEAM="8LLDD7HWZK"
+DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
+
+if [[ -z "${CODE_SIGN_IDENTITY}" || -z "${DEVELOPMENT_TEAM}" || -z "${KEYCHAIN_PROFILE}" ]]; then
+  echo "Usage: DEVELOPMENT_TEAM=<team-id> NOTARY_KEYCHAIN_PROFILE=<profile> $0 <developer-id-identity>"
+  exit 1
+fi
 
 rm -rf libwhisper/build
 cmake -G Xcode -B libwhisper/build -S libwhisper
@@ -28,7 +33,7 @@ install_name_tool -id "@rpath/libomp.dylib" ./build/libomp.dylib
 codesign --force --sign "${CODE_SIGN_IDENTITY}" --timestamp ./build/libomp.dylib
 
 xcodebuild \
-  -scheme "OpenSuperWhisper" \
+  -scheme "Vokl" \
   -configuration Release \
   -destination "platform=macOS,arch=arm64" \
   CODE_SIGN_STYLE=Manual \

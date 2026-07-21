@@ -120,5 +120,10 @@ default.profraw
 *.profraw
 *.dmg
 .cursorrules
-OpenSuperWhisper.dmg.sha256
+Vokl.dmg.sha256
 dev_config.json
+
+# Local build and design artifacts
+/build-*/
+/output/
+/:-
