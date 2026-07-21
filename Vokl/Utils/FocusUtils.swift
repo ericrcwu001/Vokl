@@ -82,6 +82,38 @@ class FocusUtils {
         let cocoaY = primaryScreen.frame.maxY - axPoint.y
         return NSPoint(x: axPoint.x, y: cocoaY)
     }
+
+    /// Converts an AX window frame (top-left origin, Y increasing downward)
+    /// into the Cocoa global coordinate space used by `NSScreen`.
+    static func convertAXRectToCocoa(_ axRect: CGRect, primaryScreenFrame: CGRect) -> CGRect {
+        CGRect(
+            x: axRect.minX,
+            y: primaryScreenFrame.maxY - axRect.maxY,
+            width: axRect.width,
+            height: axRect.height
+        )
+    }
+
+    static func screenFrameContainingLargestArea(
+        of windowFrame: CGRect,
+        screenFrames: [CGRect]
+    ) -> CGRect? {
+        var bestFrame: CGRect?
+        var largestArea: CGFloat = 0
+
+        for frame in screenFrames {
+            let intersection = frame.intersection(windowFrame)
+            guard !intersection.isNull else { continue }
+
+            let area = intersection.width * intersection.height
+            if area > largestArea {
+                bestFrame = frame
+                largestArea = area
+            }
+        }
+
+        return bestFrame
+    }
     
     /// Finds the screen that contains the given point (in Cocoa coordinates)
     static func screenContaining(point: NSPoint) -> NSScreen? {
@@ -94,16 +126,23 @@ class FocusUtils {
     }
     
     static func getFocusedWindowScreen() -> NSScreen? {
-        let systemWideElement = AXUIElementCreateSystemWide()
-        
-        var focusedWindow: AnyObject?
-        let result = AXUIElementCopyAttributeValue(systemWideElement,
-                                                   kAXFocusedWindowAttribute as CFString,
-                                                   &focusedWindow)
-        
-        guard result == .success else {
-            print("Не удалось получить сфокусированное окно")
-            return NSScreen.main
+        guard let frontmostApplication = NSWorkspace.shared.frontmostApplication else {
+            return nil
+        }
+        let applicationElement = AXUIElementCreateApplication(frontmostApplication.processIdentifier)
+
+        var focusedWindow: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(
+            applicationElement,
+            kAXFocusedWindowAttribute as CFString,
+            &focusedWindow
+        )
+
+        guard result == .success,
+              let focusedWindow,
+              CFGetTypeID(focusedWindow) == AXUIElementGetTypeID()
+        else {
+            return nil
         }
         let windowElement = focusedWindow as! AXUIElement
         
@@ -113,25 +152,34 @@ class FocusUtils {
                                                         "AXFrame" as CFString,
                                                         &windowFrameValue)
         
-        guard frameResult == .success else {
-            print("Не удалось получить фрейм окна")
-            return NSScreen.main
+        guard frameResult == .success,
+              let windowFrameValue,
+              CFGetTypeID(windowFrameValue) == AXValueGetTypeID()
+        else {
+            return nil
         }
         let frameValue = windowFrameValue as! AXValue
         
         var windowFrame = CGRect.zero
         guard AXValueGetValue(frameValue, AXValueType.cgRect, &windowFrame) else {
-            print("Не удалось извлечь CGRect из AXValue")
-            return NSScreen.main
+            return nil
         }
-        
-        for screen in NSScreen.screens {
-            if screen.frame.intersects(windowFrame) {
-                return screen
-            }
+
+        let screens = NSScreen.screens
+        guard let primaryScreenFrame = screens.first?.frame else {
+            return nil
         }
-        
-        return NSScreen.main
+        let cocoaWindowFrame = convertAXRectToCocoa(
+            windowFrame,
+            primaryScreenFrame: primaryScreenFrame
+        )
+        guard let targetFrame = screenFrameContainingLargestArea(
+            of: cocoaWindowFrame,
+            screenFrames: screens.map(\.frame)
+        ) else {
+            return nil
+        }
+        return screens.first { $0.frame == targetFrame }
     }
 
 }

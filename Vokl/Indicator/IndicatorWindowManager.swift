@@ -71,8 +71,9 @@ class IndicatorWindowManager: IndicatorViewDelegate {
             self.window = panel
         }
 
-        // Select a display once for this recording session. The pill remains
-        // anchored to that display instead of following the caret or pointer.
+        // Select a display once for this recording session. A focused caret is
+        // the most precise signal; otherwise use the frontmost app's focused
+        // window before falling back to the pointer.
         let targetScreen = point.flatMap { FocusUtils.screenContaining(point: $0) }
             ?? FocusUtils.getFocusedWindowScreen()
             ?? FocusUtils.screenContaining(point: NSEvent.mouseLocation)
@@ -166,6 +167,7 @@ class IndicatorWindowManager: IndicatorViewDelegate {
             ),
             display: true
         )
+        glow.reposition(on: screen)
     }
 
     private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {

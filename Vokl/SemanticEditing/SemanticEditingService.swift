@@ -121,6 +121,62 @@ struct SemanticEditingRequest: Sendable {
     }
 }
 
+struct SemanticEditingResponse: Sendable, Equatable {
+    /// Candidate text after decoding the model-output transport envelope.
+    let text: String
+    /// The last raw model candidate, retained for local diagnostics.
+    let rawText: String
+    let transportDiagnosticCodes: [String]
+    let validationPlan: SemanticEditingValidationPlan?
+
+    init(
+        text: String,
+        rawText: String? = nil,
+        transportDiagnosticCodes: [String] = [],
+        validationPlan: SemanticEditingValidationPlan? = nil
+    ) {
+        self.text = text
+        self.rawText = rawText ?? text
+        self.transportDiagnosticCodes = transportDiagnosticCodes
+        self.validationPlan = validationPlan
+    }
+}
+
+struct SemanticEditingValidationChunk: Sendable, Equatable {
+    let source: String
+    let candidate: String
+    let separatorAfter: String
+    let scope: SemanticEditingScope
+}
+
+struct SemanticEditingValidationPlan: Sendable, Equatable {
+    let leadingSeparator: String
+    let chunks: [SemanticEditingValidationChunk]
+
+    var reconstructedSource: String {
+        assemble(chunks.map(\.source))
+    }
+
+    func assemble(_ values: [String]) -> String {
+        guard values.count == chunks.count else { return reconstructedSourceFallback }
+        var result = leadingSeparator
+        for (value, chunk) in zip(values, chunks) {
+            result += value
+            result += chunk.separatorAfter
+        }
+        return result
+    }
+
+    private var reconstructedSourceFallback: String {
+        var result = leadingSeparator
+        for chunk in chunks {
+            result += chunk.source
+            result += chunk.separatorAfter
+        }
+        return result
+    }
+}
+
 struct ProcessedTranscription: Sendable, Equatable {
     let engineText: String
     let deterministicText: String
@@ -206,7 +262,7 @@ extension SemanticEditingFallbackReason {
 
 protocol SemanticEditingService: Sendable {
     func availability(for locale: Locale) async -> SemanticEditingAvailability
-    func edit(_ request: SemanticEditingRequest) async throws -> String
+    func edit(_ request: SemanticEditingRequest) async throws -> SemanticEditingResponse
 }
 
 struct UnavailableSemanticEditingService: SemanticEditingService {
@@ -216,7 +272,7 @@ struct UnavailableSemanticEditingService: SemanticEditingService {
         .unavailable(reason)
     }
 
-    func edit(_ request: SemanticEditingRequest) async throws -> String {
+    func edit(_ request: SemanticEditingRequest) async throws -> SemanticEditingResponse {
         throw SemanticEditingError.unavailable(reason)
     }
 }

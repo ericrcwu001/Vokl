@@ -100,10 +100,11 @@ struct TranscriptProcessingPipeline: Sendable {
             ))
         }
 
+        var editingResponseForFallback: SemanticEditingResponse?
         do {
             try Task.checkCancellation()
             onStageChange(.semanticEditing)
-            let editedText = try await semanticEditingService.edit(
+            let editingResponse = try await semanticEditingService.edit(
                 SemanticEditingRequest(
                     text: deterministicText,
                     locale: locale,
@@ -112,12 +113,18 @@ struct TranscriptProcessingPipeline: Sendable {
                     glossaryTerms: settings.semanticEditingGlossary
                 )
             )
+            editingResponseForFallback = editingResponse
+            if !editingResponse.transportDiagnosticCodes.isEmpty {
+                Self.logger.notice(
+                    "Semantic editing transport diagnostics: \(editingResponse.transportDiagnosticCodes.joined(separator: ","), privacy: .public)"
+                )
+            }
 
             try Task.checkCancellation()
             onStageChange(.validating)
-            let validation = try validator.validateAndSanitize(
+            let validation = try validate(
                 source: deterministicText,
-                candidate: editedText,
+                response: editingResponse,
                 mode: settings.semanticEditingMode,
                 locale: locale,
                 removeFillerWords: settings.removeFillerWords,
@@ -144,14 +151,15 @@ struct TranscriptProcessingPipeline: Sendable {
                         preservedOriginal: validation.text == deterministicText
                     ))
                     : (validation.text == deterministicText ? .unchanged : .edited),
-                semanticCandidateText: editedText,
+                semanticCandidateText: editingResponse.rawText,
                 semanticEditingMode: settings.semanticEditingMode,
                 semanticPromptVersion: SemanticEditingPromptCatalog.version(
                     for: settings.semanticEditingMode
                 ),
-                validationReasonCodes: validation.reasonCounts.flatMap { reasonCount in
-                    Array(repeating: reasonCount.reason.logCode, count: reasonCount.count)
-                }
+                validationReasonCodes: editingResponse.transportDiagnosticCodes
+                    + validation.reasonCounts.flatMap { reasonCount in
+                        Array(repeating: reasonCount.reason.logCode, count: reasonCount.count)
+                    }
             ))
         } catch is CancellationError {
             throw CancellationError()
@@ -165,10 +173,13 @@ struct TranscriptProcessingPipeline: Sendable {
                 deterministicText: deterministicText,
                 finalText: deterministicText,
                 outcome: .fallback(reason),
+                semanticCandidateText: editingResponseForFallback?.rawText,
                 semanticEditingMode: settings.semanticEditingMode,
                 semanticPromptVersion: SemanticEditingPromptCatalog.version(
                     for: settings.semanticEditingMode
-                )
+                ),
+                validationReasonCodes: editingResponseForFallback?
+                    .transportDiagnosticCodes ?? []
             ))
         }
     }
@@ -193,6 +204,81 @@ struct TranscriptProcessingPipeline: Sendable {
             semanticPromptVersion: semanticPromptVersion,
             validationReasonCodes: validationReasonCodes,
             engineConfidence: transcript.confidence
+        )
+    }
+
+    private func validate(
+        source: String,
+        response: SemanticEditingResponse,
+        mode: SemanticEditingMode,
+        locale: Locale,
+        removeFillerWords: Bool,
+        glossaryTerms: [String]
+    ) throws -> TranscriptEditValidationResult {
+        guard let plan = response.validationPlan else {
+            return try validator.validateAndSanitize(
+                source: source,
+                candidate: response.text,
+                mode: mode,
+                locale: locale,
+                removeFillerWords: removeFillerWords,
+                glossaryTerms: glossaryTerms
+            )
+        }
+        guard plan.reconstructedSource == source,
+              plan.assemble(plan.chunks.map(\.candidate)) == response.text else {
+            throw TranscriptEditValidationError.unsafeSubstitution
+        }
+
+        var editedChunks: [String] = []
+        var revertedChangeCount = 0
+        var orderedReasons: [TranscriptEditValidationError] = []
+        var reasonCounts: [String: Int] = [:]
+
+        for chunk in plan.chunks {
+            do {
+                let result = try validator.validateAndSanitize(
+                    source: chunk.source,
+                    candidate: chunk.candidate,
+                    mode: mode,
+                    locale: locale,
+                    scope: chunk.scope,
+                    removeFillerWords: removeFillerWords,
+                    glossaryTerms: glossaryTerms
+                )
+                editedChunks.append(result.text)
+                revertedChangeCount += result.revertedChangeCount
+                for reasonCount in result.reasonCounts {
+                    let code = reasonCount.reason.logCode
+                    if reasonCounts[code] == nil {
+                        orderedReasons.append(reasonCount.reason)
+                    }
+                    reasonCounts[code, default: 0] += reasonCount.count
+                }
+            } catch let reason as TranscriptEditValidationError {
+                // A catastrophic candidate in one chunk must not discard
+                // independently validated edits in other chunks.
+                editedChunks.append(chunk.source)
+                revertedChangeCount += 1
+                let code = reason.logCode
+                if reasonCounts[code] == nil {
+                    orderedReasons.append(reason)
+                }
+                reasonCounts[code, default: 0] += 1
+            }
+        }
+
+        let combinedReasonCounts = orderedReasons.map { reason in
+            TranscriptEditValidationReasonCount(
+                reason: reason,
+                count: reasonCounts[reason.logCode, default: 0]
+            )
+        }
+        return TranscriptEditValidationResult(
+            text: plan.assemble(editedChunks),
+            revertedChangeCount: revertedChangeCount,
+            reasons: combinedReasonCounts.map(\.reason),
+            reasonCounts: combinedReasonCounts
         )
     }
 }

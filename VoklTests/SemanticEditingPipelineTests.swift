@@ -4,6 +4,7 @@ import XCTest
 private actor RecordingSemanticEditingService: SemanticEditingService {
     enum Behavior: Sendable {
         case returnText(String)
+        case returnResponse(SemanticEditingResponse)
         case fail
         case wait
     }
@@ -24,16 +25,18 @@ private actor RecordingSemanticEditingService: SemanticEditingService {
         reportedAvailability
     }
 
-    func edit(_ request: SemanticEditingRequest) async throws -> String {
+    func edit(_ request: SemanticEditingRequest) async throws -> SemanticEditingResponse {
         requests.append(request)
         switch behavior {
         case .returnText(let text):
-            return text
+            return SemanticEditingResponse(text: text)
+        case .returnResponse(let response):
+            return response
         case .fail:
             throw SemanticEditingError.timedOut
         case .wait:
             try await Task.sleep(nanoseconds: 10_000_000_000)
-            return request.text
+            return SemanticEditingResponse(text: request.text)
         }
     }
 
@@ -64,7 +67,7 @@ final class SemanticEditingPipelineTests: XCTestCase {
         XCTAssertEqual(result.semanticEditingOutcome, .edited)
         XCTAssertEqual(result.semanticCandidateText, "We should ship Friday.")
         XCTAssertEqual(result.semanticEditingMode, .general)
-        XCTAssertEqual(result.semanticPromptVersion, "general-v3")
+        XCTAssertEqual(result.semanticPromptVersion, "general-v4")
         XCTAssertTrue(result.validationReasonCodes.isEmpty)
         let requestCount = await editor.requestCount()
         XCTAssertEqual(requestCount, 1)
@@ -223,7 +226,7 @@ final class SemanticEditingPipelineTests: XCTestCase {
         XCTAssertEqual(summary.reasons.first?.logCode, "protectedLiteralChanged")
         XCTAssertEqual(result.semanticCandidateText, "Ship 15 copies tomorrow, and email Alex.")
         XCTAssertEqual(result.semanticEditingMode, .prompt)
-        XCTAssertEqual(result.semanticPromptVersion, "prompt-v3")
+        XCTAssertEqual(result.semanticPromptVersion, "prompt-v4")
         XCTAssertEqual(result.validationReasonCodes, ["protectedLiteralChanged"])
     }
 
@@ -247,6 +250,153 @@ final class SemanticEditingPipelineTests: XCTestCase {
             return XCTFail("Expected sanitized outcome")
         }
         XCTAssertTrue(summary.preservedOriginal)
+    }
+
+    func testPipelineRecordsDecodedBoundaryEchoAsUnchangedTransportEvent() async throws {
+        let source = "We should ship Friday."
+        let raw = """
+        --- BEGIN SOURCE TRANSCRIPT ---
+        \(source)
+        --- END SOURCE TRANSCRIPT ---
+        """
+        let editor = RecordingSemanticEditingService(
+            behavior: .returnResponse(SemanticEditingResponse(
+                text: source,
+                rawText: raw,
+                transportDiagnosticCodes: [
+                    SemanticEditingTransportDiagnostic.boundaryEcho.rawValue,
+                    SemanticEditingTransportDiagnostic.retryAfterBoundaryEcho.rawValue
+                ]
+            ))
+        )
+        let pipeline = TranscriptProcessingPipeline(semanticEditingService: editor)
+
+        let outcome = try await pipeline.process(
+            transcript(source),
+            settings: semanticSettings(),
+            purpose: .dictation
+        )
+        let result = try XCTUnwrap(outcome.transcript)
+
+        XCTAssertEqual(result.finalText, source)
+        XCTAssertEqual(result.semanticEditingOutcome, .unchanged)
+        XCTAssertEqual(result.semanticCandidateText, raw)
+        XCTAssertEqual(result.validationReasonCodes, [
+            "transport.boundaryEcho",
+            "transport.retryAfterBoundaryEcho"
+        ])
+    }
+
+    func testPipelineValidatesChunksIndependentlyAndKeepsSafeChunks() async throws {
+        let source = "First sentence Ship 50 copies tomorrow."
+        let response = SemanticEditingResponse(
+            text: "First sentence. Ship 15 copies tomorrow!",
+            validationPlan: SemanticEditingValidationPlan(
+                leadingSeparator: "",
+                chunks: [
+                    SemanticEditingValidationChunk(
+                        source: "First sentence",
+                        candidate: "First sentence.",
+                        separatorAfter: " ",
+                        scope: .chunk(index: 0, count: 2)
+                    ),
+                    SemanticEditingValidationChunk(
+                        source: "Ship 50 copies tomorrow.",
+                        candidate: "Ship 15 copies tomorrow!",
+                        separatorAfter: "",
+                        scope: .chunk(index: 1, count: 2)
+                    )
+                ]
+            )
+        )
+        let editor = RecordingSemanticEditingService(behavior: .returnResponse(response))
+        let pipeline = TranscriptProcessingPipeline(semanticEditingService: editor)
+
+        let outcome = try await pipeline.process(
+            transcript(source),
+            settings: semanticSettings(),
+            purpose: .dictation
+        )
+        let result = try XCTUnwrap(outcome.transcript)
+
+        XCTAssertEqual(result.finalText, "First sentence. Ship 50 copies tomorrow!")
+        guard case .sanitized(let summary) = result.semanticEditingOutcome else {
+            return XCTFail("Expected chunk-local sanitization")
+        }
+        XCTAssertEqual(summary.revertedChangeCount, 1)
+        XCTAssertFalse(summary.preservedOriginal)
+    }
+
+    func testPipelineRestoresOnlyAChunkWhoseValidationThrows() async throws {
+        let source = "First sentence Second sentence."
+        let response = SemanticEditingResponse(
+            text: "First sentence. ",
+            validationPlan: SemanticEditingValidationPlan(
+                leadingSeparator: "",
+                chunks: [
+                    SemanticEditingValidationChunk(
+                        source: "First sentence",
+                        candidate: "First sentence.",
+                        separatorAfter: " ",
+                        scope: .chunk(index: 0, count: 2)
+                    ),
+                    SemanticEditingValidationChunk(
+                        source: "Second sentence.",
+                        candidate: "",
+                        separatorAfter: "",
+                        scope: .chunk(index: 1, count: 2)
+                    )
+                ]
+            )
+        )
+        let editor = RecordingSemanticEditingService(behavior: .returnResponse(response))
+        let pipeline = TranscriptProcessingPipeline(semanticEditingService: editor)
+
+        let outcome = try await pipeline.process(
+            transcript(source),
+            settings: semanticSettings(),
+            purpose: .dictation
+        )
+        let result = try XCTUnwrap(outcome.transcript)
+
+        XCTAssertEqual(result.finalText, "First sentence. Second sentence.")
+        guard case .sanitized(let summary) = result.semanticEditingOutcome else {
+            return XCTFail("Expected chunk-local restoration")
+        }
+        XCTAssertEqual(summary.revertedChangeCount, 1)
+        XCTAssertEqual(summary.reasons, [.emptyOutput])
+        XCTAssertFalse(summary.preservedOriginal)
+    }
+
+    func testPipelinePreservesTransportDiagnosticsWhenValidationFallsBack() async throws {
+        let source = "Keep this sentence."
+        let raw = "--- BEGIN SOURCE TRANSCRIPT ---"
+        let editor = RecordingSemanticEditingService(
+            behavior: .returnResponse(SemanticEditingResponse(
+                text: "",
+                rawText: raw,
+                transportDiagnosticCodes: [
+                    SemanticEditingTransportDiagnostic.malformedBoundaryEnvelope.rawValue
+                ]
+            ))
+        )
+        let pipeline = TranscriptProcessingPipeline(semanticEditingService: editor)
+
+        let outcome = try await pipeline.process(
+            transcript(source),
+            settings: semanticSettings(),
+            purpose: .dictation
+        )
+        let result = try XCTUnwrap(outcome.transcript)
+
+        XCTAssertEqual(result.finalText, source)
+        XCTAssertEqual(result.semanticCandidateText, raw)
+        XCTAssertEqual(result.validationReasonCodes, [
+            SemanticEditingTransportDiagnostic.malformedBoundaryEnvelope.rawValue
+        ])
+        guard case .fallback(.validationFailed(.emptyOutput)) = result.semanticEditingOutcome else {
+            return XCTFail("Expected validation fallback")
+        }
     }
 
     func testCreativeProseBypassesDeterministicFillerRemoval() async throws {
@@ -1506,6 +1656,146 @@ final class TranscriptEditValidatorTests: XCTestCase {
             )
         )
     }
+
+    func testAcceptsManyIndependentlySafeEditsBeyondFormerAggregateCap() throws {
+        let source = Array(repeating: "Use the data set for training.", count: 16)
+            .joined(separator: " ")
+        let candidate = Array(repeating: "Use the dataset for training.", count: 16)
+            .joined(separator: " ")
+
+        try validator.validate(
+            source: source,
+            candidate: candidate,
+            mode: .prompt
+        )
+    }
+
+    func testLeadingFillerRemovalDoesNotInventARefusal() throws {
+        try validator.validate(
+            source: "Um, I can't help with that request.",
+            candidate: "I can't help with that request.",
+            mode: .prompt,
+            removeFillerWords: true
+        )
+    }
+
+    func testRejectsMovingExistingCurrencySymbol() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Use $50 for training and 15 for testing.",
+                candidate: "Use 50 for training and $15 for testing.",
+                mode: .general
+            )
+        )
+    }
+
+    func testPreservesMeaningBearingBasically() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "The two methods are basically equivalent.",
+                candidate: "The two methods are equivalent.",
+                mode: .general,
+                removeFillerWords: true
+            )
+        )
+    }
+
+    func testPreservesMicrometerUnitWrittenAsUm() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Use a 5 um gap for the sensor.",
+                candidate: "Use a 5 gap for the sensor.",
+                mode: .general,
+                removeFillerWords: true
+            )
+        )
+    }
+
+    func testRetainsProfileIndependentRunawayExpansionCircuitBreaker() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Keep this sentence.",
+                candidate: "Keep this sentence. " + String(repeating: "invented ", count: 200),
+                mode: .general
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? TranscriptEditValidationError,
+                .excessiveExpansion
+            )
+        }
+    }
+
+    func testRejectsPathologicalPunctuationFlood() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Keep this sentence.",
+                candidate: "Keep this sentence." + String(repeating: "!", count: 40),
+                mode: .general
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? TranscriptEditValidationError,
+                .excessiveNovelContent
+            )
+        }
+    }
+
+    func testRejectsRemovingMathSymbol() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Set x to +1.",
+                candidate: "Set x to 1.",
+                mode: .general
+            )
+        )
+    }
+
+    func testPreservesSentenceInitialMeaningBearingBasically() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "Basically, all records are equivalent.",
+                candidate: "All records are equivalent.",
+                mode: .general,
+                removeFillerWords: true
+            )
+        )
+    }
+
+    func testPreservesParentheticalMeaningBearingBasically() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "The methods are, basically, equivalent.",
+                candidate: "The methods are equivalent.",
+                mode: .general,
+                removeFillerWords: true
+            )
+        )
+    }
+
+    func testCreativeProsePreservesNumberSpellingExactly() {
+        XCTAssertThrowsError(
+            try validator.validate(
+                source: "The city held fifty billion fireflies.",
+                candidate: "The city held 50 billion fireflies.",
+                mode: .creativeProse
+            )
+        )
+    }
+
+    func testSymbolAnchorsPermitAdjacentSafeOrthographicNormalization() throws {
+        try validator.validate(
+            source: "Use the data set™.",
+            candidate: "Use the dataset™.",
+            mode: .prompt
+        )
+
+        try validator.validate(
+            source: "We're gonna™ ship it.",
+            candidate: "We're going to™ ship it.",
+            mode: .prompt
+        )
+    }
 }
 
 final class SemanticEditingPromptCatalogTests: XCTestCase {
@@ -1520,9 +1810,10 @@ final class SemanticEditingPromptCatalogTests: XCTestCase {
             removeFillerWords: true
         )
 
-        XCTAssertEqual(envelope.version, "prompt-v3")
+        XCTAssertEqual(envelope.version, "prompt-v4")
         XCTAssertTrue(envelope.prompt.contains("--- BEGIN SOURCE TRANSCRIPT 2 ---"))
         XCTAssertTrue(envelope.prompt.contains(source))
+        XCTAssertEqual(envelope.sourceBoundary, "SOURCE TRANSCRIPT 2")
         XCTAssertTrue(envelope.instructions.contains("preference, comparison, approximation"))
     }
 
@@ -1537,6 +1828,155 @@ final class SemanticEditingPromptCatalogTests: XCTestCase {
 
         XCTAssertTrue(envelope.instructions.contains("chunk 2 of 3"))
         XCTAssertTrue(envelope.instructions.contains("do not add document-wide headings"))
+    }
+}
+
+final class SemanticEditingResponseDecoderTests: XCTestCase {
+    private let decoder = SemanticEditingResponseDecoder()
+
+    func testExactBoundaryEchoIsDecodedAndRequestsRetry() {
+        let source = "For my class, there are two sections."
+        let raw = """
+        --- BEGIN SOURCE TRANSCRIPT ---
+        \(source)
+        --- END SOURCE TRANSCRIPT ---
+        """
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, source)
+        XCTAssertEqual(result.diagnostics, [.boundaryEcho])
+        XCTAssertTrue(result.shouldRetry)
+    }
+
+    func testExactBoundaryAroundEditedPayloadPreservesEditWithoutRetry() {
+        let source = "Um, we should ship Friday."
+        let edited = "We should ship Friday."
+        let raw = """
+        --- BEGIN SOURCE TRANSCRIPT ---
+        \(edited)
+        --- END SOURCE TRANSCRIPT ---
+        """
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, edited)
+        XCTAssertEqual(result.diagnostics, [.boundaryEcho])
+        XCTAssertFalse(result.shouldRetry)
+    }
+
+    func testMalformedOrSurroundedEnvelopeIsNotStripped() {
+        let source = "Keep this text."
+        let raw = "Commentary\n--- BEGIN SOURCE TRANSCRIPT ---\nKeep this text."
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, raw)
+        XCTAssertEqual(result.diagnostics, [.malformedBoundaryEnvelope])
+        XCTAssertTrue(result.shouldRetry)
+    }
+
+    func testCompleteSurroundedEnvelopeIsNotStrippedAndRequestsRetry() {
+        let source = "Keep this text."
+        let raw = """
+        Commentary
+        --- BEGIN SOURCE TRANSCRIPT ---
+        \(source)
+        --- END SOURCE TRANSCRIPT ---
+        """
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, raw)
+        XCTAssertEqual(result.diagnostics, [.malformedBoundaryEnvelope])
+        XCTAssertTrue(result.shouldRetry)
+    }
+
+    func testNestedEnvelopeIsNotStrippedAndRequestsRetry() {
+        let source = "Keep this text."
+        let raw = """
+        --- BEGIN SOURCE TRANSCRIPT ---
+        --- BEGIN SOURCE TRANSCRIPT ---
+        \(source)
+        --- END SOURCE TRANSCRIPT ---
+        --- END SOURCE TRANSCRIPT ---
+        """
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, raw)
+        XCTAssertEqual(result.diagnostics, [.malformedBoundaryEnvelope])
+        XCTAssertTrue(result.shouldRetry)
+    }
+
+    func testUnwrappedCRLFResponsePreservesLineEndings() {
+        let raw = "First line.\r\nSecond line."
+
+        let result = decoder.decode(
+            raw,
+            source: raw,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, raw)
+        XCTAssertTrue(result.diagnostics.isEmpty)
+        XCTAssertFalse(result.shouldRetry)
+    }
+
+    func testWrappedCRLFEchoReturnsExactSourceLineEndings() {
+        let source = "First line.\r\nSecond line."
+        let raw = "--- BEGIN SOURCE TRANSCRIPT ---\r\n"
+            + source
+            + "\r\n--- END SOURCE TRANSCRIPT ---"
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT"
+        )
+
+        XCTAssertEqual(result.text, source)
+        XCTAssertEqual(result.diagnostics, [.boundaryEcho])
+        XCTAssertTrue(result.shouldRetry)
+    }
+
+    func testCollisionFreeBoundaryDoesNotStripDictatedLiteralBoundary() {
+        let source = "Preserve --- BEGIN SOURCE TRANSCRIPT --- literally."
+        let raw = """
+        --- BEGIN SOURCE TRANSCRIPT 2 ---
+        \(source)
+        --- END SOURCE TRANSCRIPT 2 ---
+        """
+
+        let result = decoder.decode(
+            raw,
+            source: source,
+            sourceBoundary: "SOURCE TRANSCRIPT 2"
+        )
+
+        XCTAssertEqual(result.text, source)
+        XCTAssertEqual(result.diagnostics, [.boundaryEcho])
+        XCTAssertTrue(result.shouldRetry)
     }
 }
 

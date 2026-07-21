@@ -3,17 +3,33 @@ import Foundation
 import FoundationModels
 
 @available(macOS 26.0, *)
+@Generable(description: "A source-preserving transcript edit")
+private struct GeneratedTranscriptEdit {
+    @Guide(description: "Only the edited source text, with no boundary markers, label, explanation, or commentary")
+    var editedText: String
+}
+
+@available(macOS 26.0, *)
 actor AppleSemanticEditingService: SemanticEditingService {
     private struct PreparedGeneration: Sendable {
         let source: String
         let scope: SemanticEditingScope
         let instructions: String
         let prompt: String
+        let retryPrompt: String
+        let sourceBoundary: String
         let maximumResponseTokens: Int
+    }
+
+    private struct GeneratedChunk: Sendable {
+        let text: String
+        let rawText: String
+        let diagnostics: [SemanticEditingTransportDiagnostic]
     }
 
     private let model: SystemLanguageModel
     private let chunker: TranscriptChunker
+    private let responseDecoder = SemanticEditingResponseDecoder()
     private var editInProgress = false
     private var editWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -39,7 +55,7 @@ actor AppleSemanticEditingService: SemanticEditingService {
         Self.availability(of: model, for: locale)
     }
 
-    func edit(_ request: SemanticEditingRequest) async throws -> String {
+    func edit(_ request: SemanticEditingRequest) async throws -> SemanticEditingResponse {
         await acquireEditingSlot()
         defer { releaseEditingSlot() }
         return try await withTimeout(seconds: request.timeoutSeconds) { [self] in
@@ -47,7 +63,9 @@ actor AppleSemanticEditingService: SemanticEditingService {
         }
     }
 
-    private func performEdit(_ request: SemanticEditingRequest) async throws -> String {
+    private func performEdit(
+        _ request: SemanticEditingRequest
+    ) async throws -> SemanticEditingResponse {
         let currentAvailability = Self.availability(of: model, for: request.locale)
         guard currentAvailability == .available else {
             if case .unavailable(let reason) = currentAvailability {
@@ -69,7 +87,9 @@ actor AppleSemanticEditingService: SemanticEditingService {
             for: request.text,
             maximumEstimatedTokens: maximumSourceTokens
         )
-        guard !chunkPlan.chunks.isEmpty else { return request.text }
+        guard !chunkPlan.chunks.isEmpty else {
+            return SemanticEditingResponse(text: request.text)
+        }
 
         // Preflight every call before starting inference so an oversized later
         // chunk cannot leave the user waiting for work that will be discarded.
@@ -87,10 +107,13 @@ actor AppleSemanticEditingService: SemanticEditingService {
                 removeFillerWords: request.removeFillerWords,
                 glossaryTerms: request.glossaryTerms
             )
+            let retryPrompt = repairPrompt(for: envelope.prompt)
             let responseTokens = try await responseTokenBudget(
                 mode: request.mode,
                 instructions: envelope.instructions,
-                prompt: envelope.prompt,
+                // Budget against the larger retry request so an echo near the
+                // context limit cannot make the repair call predictably fail.
+                prompt: retryPrompt,
                 sourceText: chunk.source
             )
             prepared.append(PreparedGeneration(
@@ -98,37 +121,153 @@ actor AppleSemanticEditingService: SemanticEditingService {
                 scope: scope,
                 instructions: envelope.instructions,
                 prompt: envelope.prompt,
+                retryPrompt: retryPrompt,
+                sourceBoundary: envelope.sourceBoundary,
                 maximumResponseTokens: responseTokens
             ))
         }
 
-        var editedChunks: [String] = []
+        var editedChunks: [GeneratedChunk] = []
         editedChunks.reserveCapacity(prepared.count)
-        for generation in prepared {
+        for (index, generation) in prepared.enumerated() {
             try Task.checkCancellation()
             guard clock.now < deadline else { throw SemanticEditingError.timedOut }
-            let edited = try await generate(generation)
+            let edited = try await generate(
+                generation,
+                deadline: deadline,
+                remainingGenerationCount: prepared.count - index - 1
+            )
             editedChunks.append(edited)
         }
 
-        return chunkPlan.assemble(editedChunks)
+        let validationChunks = zip(
+            zip(chunkPlan.chunks, prepared),
+            editedChunks
+        ).map { pair, edited in
+            SemanticEditingValidationChunk(
+                source: pair.0.source,
+                candidate: edited.text,
+                separatorAfter: pair.0.separatorAfter,
+                scope: pair.1.scope
+            )
+        }
+        return SemanticEditingResponse(
+            text: chunkPlan.assemble(editedChunks.map(\.text)),
+            rawText: chunkPlan.assemble(editedChunks.map(\.rawText)),
+            transportDiagnosticCodes: editedChunks
+                .flatMap(\.diagnostics)
+                .map(\.rawValue),
+            validationPlan: SemanticEditingValidationPlan(
+                leadingSeparator: chunkPlan.leadingSeparator,
+                chunks: validationChunks
+            )
+        )
     }
 
-    private func generate(_ generation: PreparedGeneration) async throws -> String {
+    private func generate(
+        _ generation: PreparedGeneration,
+        deadline: ContinuousClock.Instant,
+        remainingGenerationCount: Int
+    ) async throws -> GeneratedChunk {
+        let clock = ContinuousClock()
+        let firstStarted = clock.now
+        let firstRaw = try await generateRaw(
+            generation,
+            prompt: generation.prompt
+        )
+        let first = responseDecoder.decode(
+            firstRaw,
+            source: generation.source,
+            sourceBoundary: generation.sourceBoundary
+        )
+        var diagnostics = first.diagnostics
+        guard first.shouldRetry else {
+            return GeneratedChunk(
+                text: first.text,
+                rawText: firstRaw,
+                diagnostics: diagnostics
+            )
+        }
+
+        let firstDuration = firstStarted.duration(to: clock.now)
+        let remaining = clock.now.duration(to: deadline)
+        // Reserve approximately one measured pass for the retry and for every
+        // untouched chunk, plus a cancellation buffer. A repair must not turn
+        // a safe decoded echo into a later whole-request timeout.
+        var minimumRetryWindow = firstDuration + .seconds(1)
+        for _ in 0..<remainingGenerationCount {
+            minimumRetryWindow += firstDuration
+        }
+        guard remaining >= minimumRetryWindow else {
+            diagnostics.append(.retrySkippedDeadline)
+            return GeneratedChunk(
+                text: first.text,
+                rawText: firstRaw,
+                diagnostics: diagnostics
+            )
+        }
+
+        diagnostics.append(
+            first.diagnostics.contains(.malformedBoundaryEnvelope)
+                ? .retryAfterMalformedBoundary
+                : .retryAfterBoundaryEcho
+        )
+        do {
+            let retryRaw = try await generateRaw(
+                generation,
+                prompt: generation.retryPrompt
+            )
+            let retry = responseDecoder.decode(
+                retryRaw,
+                source: generation.source,
+                sourceBoundary: generation.sourceBoundary
+            )
+            diagnostics.append(contentsOf: retry.diagnostics)
+            if retry.shouldRetry {
+                diagnostics.append(.retryReturnedBoundaryFailure)
+            }
+            return GeneratedChunk(
+                text: retry.text,
+                rawText: retryRaw,
+                diagnostics: diagnostics
+            )
+        } catch {
+            try Task.checkCancellation()
+            diagnostics.append(.retryFailed)
+            return GeneratedChunk(
+                text: first.text,
+                rawText: firstRaw,
+                diagnostics: diagnostics
+            )
+        }
+    }
+
+    private func repairPrompt(for prompt: String) -> String {
+        """
+        \(prompt)
+
+        OUTPUT REPAIR: A previous attempt copied or malformed the source boundary lines. Perform the requested copyedit now. Put only the edited source in editedText. Do not include either boundary line.
+        """
+    }
+
+    private func generateRaw(
+        _ generation: PreparedGeneration,
+        prompt: String
+    ) async throws -> String {
         let session = LanguageModelSession(
             model: model,
             instructions: generation.instructions
         )
         let response = try await session.respond(
-            to: generation.prompt,
+            to: prompt,
+            generating: GeneratedTranscriptEdit.self,
             options: GenerationOptions(
                 sampling: .greedy,
                 maximumResponseTokens: generation.maximumResponseTokens
             )
         )
-        // Do not strip output-looking prefixes or tags. They may be legitimate
-        // dictated content; unexpected additions are rejected by validation.
-        return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return response.content.editedText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func responseTokenBudget(

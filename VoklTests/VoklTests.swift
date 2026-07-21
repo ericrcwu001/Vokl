@@ -99,6 +99,34 @@ final class IndicatorWindowLayoutTests: XCTestCase {
     }
 }
 
+final class FocusUtilsGeometryTests: XCTestCase {
+    func testConvertsAXWindowFrameToDisplayBelowPrimaryScreen() {
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let axFrame = CGRect(x: 200, y: 1_000, width: 800, height: 500)
+
+        let cocoaFrame = FocusUtils.convertAXRectToCocoa(
+            axFrame,
+            primaryScreenFrame: primary
+        )
+
+        XCTAssertEqual(cocoaFrame, CGRect(x: 200, y: -600, width: 800, height: 500))
+    }
+
+    func testChoosesScreenWithLargestFocusedWindowArea() {
+        let left = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let focusedWindow = CGRect(x: -200, y: 100, width: 1_000, height: 700)
+
+        XCTAssertEqual(
+            FocusUtils.screenFrameContainingLargestArea(
+                of: focusedWindow,
+                screenFrames: [left, primary]
+            ),
+            primary
+        )
+    }
+}
+
 final class WhisperEngineMultiChannelTests: XCTestCase {
     func testMakeTargetFormat_withSixChannels_returnsFormat() {
         let engine = WhisperEngine()

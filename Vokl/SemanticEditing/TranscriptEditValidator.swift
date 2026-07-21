@@ -2,13 +2,11 @@ import Foundation
 
 enum TranscriptEditValidationError: Error, Sendable, Equatable {
     case emptyOutput
-    case aggregateRewriteExceededBudget
     case excessiveExpansion
     case protectedLiteralChanged(String)
     case protectedTermChanged(String)
     case unverifiedDeletion
     case excessiveNovelContent
-    case sourceOrderChanged
     case likelyTruncated
     case likelyRefusal
     case unexpectedOutputLabel
@@ -18,13 +16,11 @@ enum TranscriptEditValidationError: Error, Sendable, Equatable {
     var description: String {
         switch self {
         case .emptyOutput: return "empty output"
-        case .aggregateRewriteExceededBudget: return "suggested rewrite changed too much content"
         case .excessiveExpansion: return "excessive expansion"
         case .protectedLiteralChanged: return "protected literal changed"
         case .protectedTermChanged: return "protected semantic term changed"
         case .unverifiedDeletion: return "some suggested deletions could not be verified"
         case .excessiveNovelContent: return "new content was introduced"
-        case .sourceOrderChanged: return "source order changed"
         case .likelyTruncated: return "output appears truncated"
         case .likelyRefusal: return "output appears to be a refusal"
         case .unexpectedOutputLabel: return "output added a response label"
@@ -36,13 +32,11 @@ enum TranscriptEditValidationError: Error, Sendable, Equatable {
     var logCode: String {
         switch self {
         case .emptyOutput: return "emptyOutput"
-        case .aggregateRewriteExceededBudget: return "aggregateRewriteExceededBudget"
         case .excessiveExpansion: return "excessiveExpansion"
         case .protectedLiteralChanged: return "protectedLiteralChanged"
         case .protectedTermChanged: return "protectedTermChanged"
         case .unverifiedDeletion: return "unverifiedDeletion"
         case .excessiveNovelContent: return "excessiveNovelContent"
-        case .sourceOrderChanged: return "sourceOrderChanged"
         case .likelyTruncated: return "likelyTruncated"
         case .likelyRefusal: return "likelyRefusal"
         case .unexpectedOutputLabel: return "unexpectedOutputLabel"
@@ -93,6 +87,32 @@ struct TranscriptEditValidator: Sendable {
     private struct CorrectionSpan: Sendable, Equatable {
         let supersededRange: NSRange
         let replacementRange: NSRange
+    }
+
+    private struct SymbolAnchor: Equatable {
+        let scalar: UInt32
+        let previousToken: String?
+        let nextToken: String?
+    }
+
+    private struct PunctuationStats {
+        let count: Int
+        let longestRun: Int
+    }
+
+    private enum ProvenEditKind: Sendable, Equatable {
+        case explicitCorrection
+        case fillerCleanup
+        case repetitionCleanup
+        case orthographicNormalization
+        case numberFormatting
+        case boundedNormalization
+        case asrCorrection
+    }
+
+    private enum EditDisposition: Sendable, Equatable {
+        case accept(ProvenEditKind)
+        case reject(TranscriptEditValidationError)
     }
 
     private static let wordPattern = try! NSRegularExpression(
@@ -318,7 +338,7 @@ struct TranscriptEditValidator: Sendable {
             removeFillerWords: removeFillerWords
         )
         let glossary = sanitizedGlossary(glossaryTerms)
-        try validateGlobalShape(source: source, candidate: candidate, policy: policy)
+        try validateResourceBounds(source: source, candidate: candidate, policy: policy)
 
         let initial = try analyze(
             source: source,
@@ -330,6 +350,7 @@ struct TranscriptEditValidator: Sendable {
         )
         guard !initial.unsafeHunks.isEmpty else {
             if let failure = initial.globalProtectionFailure { throw failure }
+            try validateOutputShape(source: source, candidate: candidate)
             return TranscriptEditValidationResult(
                 text: candidate,
                 revertedChangeCount: 0,
@@ -349,7 +370,7 @@ struct TranscriptEditValidator: Sendable {
             throw initial.unsafeHunks[0].1
         }
 
-        try validateGlobalShape(source: source, candidate: sanitized, policy: policy)
+        try validateResourceBounds(source: source, candidate: sanitized, policy: policy)
         let final = try analyze(
             source: source,
             candidate: sanitized,
@@ -363,6 +384,7 @@ struct TranscriptEditValidator: Sendable {
                 ?? final.globalProtectionFailure
                 ?? TranscriptEditValidationError.unsafeSubstitution
         }
+        try validateOutputShape(source: source, candidate: sanitized)
 
         let reasonCounts = summarizedReasons(initial.unsafeHunks.map(\.1))
         return TranscriptEditValidationResult(
@@ -413,41 +435,9 @@ struct TranscriptEditValidator: Sendable {
             candidateTokens: candidateTokens,
             matches: alignment
         )
-        let permittedCleanupTokenIndices = Set(hunks.flatMap { hunk -> [Int] in
-            guard hunk.candidateTokenRange.isEmpty else { return [] }
-            return removableCleanupTokenIndices(
-                in: hunk,
-                source: source,
-                policy: policy,
-                locale: locale,
-                sourceTokens: sourceTokens
-            )
-        })
-        let permittedRemovedTokenIndices = ignoredCorrectionTokenIndices
-            .union(permittedCleanupTokenIndices)
-        let removedCount = sourceTokens.count - alignment.count
-        let insertedCount = candidateTokens.count - alignment.count
-        let absoluteChangeAllowance = max(
-            2,
-            Int(ceil(Double(sourceTokens.count) * policy.maximumChangedTokenFraction))
-        )
-        let changedFraction = Double(max(removedCount, insertedCount))
-            / Double(max(sourceTokens.count, 1))
-        let effectiveRemovedCount = max(0, removedCount - permittedRemovedTokenIndices.count)
-        let exceedsAggregateBudget = max(effectiveRemovedCount, insertedCount)
-            > absoluteChangeAllowance
-
-        let orderedCoverage = Double(
-            min(sourceTokens.count, alignment.count + permittedRemovedTokenIndices.count)
-        )
-            / Double(max(sourceTokens.count, 1))
-        let changesSourceOrder = orderedCoverage < policy.minimumOrderedCoverage
-            && max(effectiveRemovedCount, insertedCount) > 2
-        _ = changedFraction
-
         var unsafe: [(EditHunk, TranscriptEditValidationError)] = []
         for hunk in hunks {
-            if let reason = unsafeReason(
+            let disposition = classifyEdit(
                 for: hunk,
                 source: source,
                 candidate: candidate,
@@ -457,24 +447,16 @@ struct TranscriptEditValidator: Sendable {
                 locale: locale,
                 correctionSpans: correctionSpans,
                 glossaryTerms: glossaryTerms
-            ) {
+            )
+            if case .reject(let reason) = disposition {
                 unsafe.append((hunk, reason))
             }
         }
 
-        // Local classification comes first so safe edits can survive an
-        // over-broad candidate. Once unsafe hunks have been restored, the
-        // second analysis applies these aggregate circuit breakers to the
-        // surviving edits only.
+        // Semantic acceptance is local and evidence-based. A document may
+        // contain any number of independently proven-safe edits; raw edit
+        // percentages do not establish whether meaning was preserved.
         if unsafe.isEmpty {
-            if exceedsAggregateBudget {
-                throw insertedCount > removedCount
-                    ? TranscriptEditValidationError.excessiveNovelContent
-                    : TranscriptEditValidationError.aggregateRewriteExceededBudget
-            }
-            if changesSourceOrder {
-                throw TranscriptEditValidationError.sourceOrderChanged
-            }
             try validateTerminalIntegrity(
                 sourceTokens: sourceTokens,
                 candidateTokens: candidateTokens,
@@ -505,7 +487,7 @@ struct TranscriptEditValidator: Sendable {
         return Analysis(unsafeHunks: unsafe, globalProtectionFailure: globalFailure)
     }
 
-    private func validateGlobalShape(
+    private func validateResourceBounds(
         source: String,
         candidate: String,
         policy: SemanticEditingPolicy
@@ -513,10 +495,19 @@ struct TranscriptEditValidator: Sendable {
         let sourceBytes = max(source.utf8.count, 1)
         let maximumBytes = max(
             Int(Double(sourceBytes) * policy.maximumRawExpansion),
-            sourceBytes + 96
+            sourceBytes + 512
         )
         guard candidate.utf8.count <= maximumBytes else {
             throw TranscriptEditValidationError.excessiveExpansion
+        }
+    }
+
+    private func validateOutputShape(
+        source: String,
+        candidate: String
+    ) throws {
+        guard !hasPathologicalPunctuation(source: source, candidate: candidate) else {
+            throw TranscriptEditValidationError.excessiveNovelContent
         }
         guard !hasUnexpectedSymbols(source: source, candidate: candidate) else {
             throw TranscriptEditValidationError.excessiveNovelContent
@@ -524,18 +515,27 @@ struct TranscriptEditValidator: Sendable {
 
         let sourcePrefix = normalizedOutputPrefix(source)
         let candidatePrefix = normalizedOutputPrefix(candidate)
-        if looksLikeRefusal(candidatePrefix), !looksLikeRefusal(sourcePrefix) {
+        let normalizedSource = source
+            .lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+        if looksLikeRefusal(candidatePrefix),
+           !looksLikeRefusal(sourcePrefix),
+           !containsRefusalPhrase(normalizedSource) {
             throw TranscriptEditValidationError.likelyRefusal
         }
-        if hasUnexpectedOutputLabel(candidatePrefix), !hasUnexpectedOutputLabel(sourcePrefix) {
+        if hasUnexpectedOutputLabel(candidatePrefix),
+           !hasUnexpectedOutputLabel(sourcePrefix),
+           !containsOutputLabel(normalizedSource) {
             throw TranscriptEditValidationError.unexpectedOutputLabel
         }
-        if looksLikePromptResponse(candidatePrefix), !looksLikePromptResponse(sourcePrefix) {
+        if looksLikePromptResponse(candidatePrefix),
+           !looksLikePromptResponse(sourcePrefix),
+           !containsPromptResponsePhrase(normalizedSource) {
             throw TranscriptEditValidationError.likelyPromptResponse
         }
     }
 
-    private func unsafeReason(
+    private func classifyEdit(
         for hunk: EditHunk,
         source: String,
         candidate: String,
@@ -545,7 +545,7 @@ struct TranscriptEditValidator: Sendable {
         locale: Locale,
         correctionSpans: [CorrectionSpan],
         glossaryTerms: [String]
-    ) -> TranscriptEditValidationError? {
+    ) -> EditDisposition {
         let sourceSlice = Array(sourceTokens[hunk.sourceTokenRange])
         let candidateSlice = Array(candidateTokens[hunk.candidateTokenRange])
         let sourceSegment = (source as NSString).substring(with: hunk.sourceCharacterRange)
@@ -556,7 +556,7 @@ struct TranscriptEditValidator: Sendable {
             sourceTokens: sourceTokens,
             correctionSpans: correctionSpans
         ) {
-            return nil
+            return .accept(.explicitCorrection)
         }
 
         if let changed = changedSemanticAnchor(
@@ -564,7 +564,7 @@ struct TranscriptEditValidator: Sendable {
             candidateTokens: candidateSlice,
             protectsPerspective: policy.protectsPerspective
         ) {
-            return .protectedTermChanged(changed)
+            return .reject(.protectedTermChanged(changed))
         }
 
         let verifiedASRCorrection = likelyASRCorrection(
@@ -583,7 +583,7 @@ struct TranscriptEditValidator: Sendable {
             policy: policy,
             allowIntroducedIdentifier: verifiedASRCorrection
         ) {
-            return .protectedLiteralChanged(changed)
+            return .reject(.protectedLiteralChanged(changed))
         }
 
         if sourceGlossaryTermWasChanged(
@@ -591,11 +591,11 @@ struct TranscriptEditValidator: Sendable {
             candidateSegment: candidateSegment,
             glossaryTerms: glossaryTerms
         ) {
-            return .protectedTermChanged("glossary")
+            return .reject(.protectedTermChanged("glossary"))
         }
 
         if sourceSlice.isEmpty {
-            return .excessiveNovelContent
+            return .reject(.excessiveNovelContent)
         }
         if candidateSlice.isEmpty {
             if isAdjacentRepetition(
@@ -604,7 +604,7 @@ struct TranscriptEditValidator: Sendable {
             ), policy.mode != .creativeProse,
                !hasClausePunctuation(sourceSegment),
                !isLiteralEditContext(hunk: hunk, allSourceTokens: sourceTokens) {
-                return nil
+                return .accept(.repetitionCleanup)
             }
             let removableIndices = removableCleanupTokenIndices(
                 in: hunk,
@@ -614,29 +614,31 @@ struct TranscriptEditValidator: Sendable {
                 sourceTokens: sourceTokens
             )
             if removableIndices.count == hunk.sourceTokenRange.count {
-                return nil
+                return .accept(.fillerCleanup)
             }
-            return .unverifiedDeletion
+            return .reject(.unverifiedDeletion)
         }
 
         if isSafeOrthographicBoundaryChange(
             sourceTokens: sourceSlice,
             candidateTokens: candidateSlice
         ) {
-            return nil
+            return .accept(.orthographicNormalization)
         }
         if numberTextEquivalent(sourceSegment, candidateSegment) {
-            return nil
+            return policy.mode == .creativeProse
+                ? .reject(.protectedLiteralChanged("number"))
+                : .accept(.numberFormatting)
         }
         if isSafeBoundedNormalization(
             sourceTokens: sourceSlice,
             candidateTokens: candidateSlice,
             mode: policy.mode
         ) {
-            return nil
+            return .accept(.boundedNormalization)
         }
         if verifiedASRCorrection {
-            return nil
+            return .accept(.asrCorrection)
         }
 
         if isNearRepetitionReplacement(
@@ -645,9 +647,9 @@ struct TranscriptEditValidator: Sendable {
         ), policy.mode != .creativeProse,
            !hasClausePunctuation(sourceSegment),
            !isLiteralEditContext(hunk: hunk, allSourceTokens: sourceTokens) {
-            return nil
+            return .accept(.repetitionCleanup)
         }
-        return .unsafeSubstitution
+        return .reject(.unsafeSubstitution)
     }
 
     private func isSafeBoundedNormalization(
@@ -1496,6 +1498,14 @@ struct TranscriptEditValidator: Sendable {
                 hunk: hunk
             )
         }) else { return false }
+        guard !sourceTokens.contains(where: {
+            isLikelyMeasurementUnit(
+                $0,
+                allSourceTokens: allSourceTokens,
+                sourceSegment: sourceSegment,
+                hunk: hunk
+            )
+        }) else { return false }
         let contextStart = max(0, hunk.sourceTokenRange.lowerBound - 4)
         let contextEnd = min(allSourceTokens.count, hunk.sourceTokenRange.upperBound + 3)
         let precedingRequestTokens = allSourceTokens[
@@ -1531,8 +1541,16 @@ struct TranscriptEditValidator: Sendable {
         }) else { return false }
 
         for token in sourceTokens {
-            if Self.fillerTerms.contains(token.normalized)
-                || token.normalized == "basically" {
+            if Self.fillerTerms.contains(token.normalized) {
+                continue
+            }
+            if token.normalized == "basically" {
+                guard isRemovableDiscourseBasically(
+                    token,
+                    sourceSegment: sourceSegment,
+                    hunk: hunk,
+                    allSourceTokens: allSourceTokens
+                ) else { return false }
                 continue
             }
             guard isRemovableDiscourseLike(
@@ -1544,6 +1562,61 @@ struct TranscriptEditValidator: Sendable {
             ) else { return false }
         }
         return true
+    }
+
+    private func isLikelyMeasurementUnit(
+        _ token: Token,
+        allSourceTokens: [Token],
+        sourceSegment: String,
+        hunk: EditHunk
+    ) -> Bool {
+        guard token.normalized == "um",
+              let index = allSourceTokens.firstIndex(where: { $0.range == token.range }),
+              index > 0 else { return false }
+        let previous = allSourceTokens[index - 1]
+        guard previous.surface.allSatisfy(\.isNumber) else { return false }
+        let gap = NSRange(
+            location: NSMaxRange(previous.range) - hunk.sourceCharacterRange.location,
+            length: max(0, token.range.location - NSMaxRange(previous.range))
+        )
+        let segment = sourceSegment as NSString
+        guard gap.location >= 0, NSMaxRange(gap) <= segment.length else { return false }
+        return segment.substring(with: gap).allSatisfy(\.isWhitespace)
+    }
+
+    private func isRemovableDiscourseBasically(
+        _ token: Token,
+        sourceSegment: String,
+        hunk: EditHunk,
+        allSourceTokens: [Token]
+    ) -> Bool {
+        guard let index = allSourceTokens.firstIndex(where: { $0.range == token.range })
+        else { return false }
+        let previous = stride(from: index - 1, through: 0, by: -1).first { candidate in
+            !Self.fillerTerms.contains(allSourceTokens[candidate].normalized)
+                && allSourceTokens[candidate].normalized != "like"
+                && allSourceTokens[candidate].normalized != "basically"
+        }.map { allSourceTokens[$0].normalized }
+        let next = (index + 1..<allSourceTokens.count).first { candidate in
+            !Self.fillerTerms.contains(allSourceTokens[candidate].normalized)
+                && allSourceTokens[candidate].normalized != "like"
+                && allSourceTokens[candidate].normalized != "basically"
+        }.map { allSourceTokens[$0].normalized }
+        let adjacentToLike = (index > 0 && allSourceTokens[index - 1].normalized == "like")
+            || (index + 1 < allSourceTokens.count
+                && allSourceTokens[index + 1].normalized == "like")
+        let adjacentToHesitation = (index > 0
+                && Self.fillerTerms.contains(allSourceTokens[index - 1].normalized))
+            || (index + 1 < allSourceTokens.count
+                && Self.fillerTerms.contains(allSourceTokens[index + 1].normalized))
+        if adjacentToHesitation {
+            return true
+        }
+        if adjacentToLike,
+           next.map(Self.likelyVerbAfterDiscourseLike.contains) == true {
+            return true
+        }
+        return previous.map(Self.discourseLikePredecessors.contains) == true
     }
 
     private func isRemovableDiscourseLike(
@@ -2058,11 +2131,25 @@ struct TranscriptEditValidator: Sendable {
             || normalized.hasPrefix("as an ai")
     }
 
+    private func containsRefusalPhrase(_ normalized: String) -> Bool {
+        [
+            "i can't help", "i cannot help", "i'm unable to",
+            "i am unable to", "as an ai"
+        ].contains(where: normalized.contains)
+    }
+
     private func hasUnexpectedOutputLabel(_ normalized: String) -> Bool {
         normalized.hasPrefix("edited transcript:")
             || normalized.hasPrefix("edited text:")
             || normalized.hasPrefix("output:")
             || normalized.hasPrefix("rewritten transcript:")
+    }
+
+    private func containsOutputLabel(_ normalized: String) -> Bool {
+        [
+            "edited transcript:", "edited text:", "output:",
+            "rewritten transcript:"
+        ].contains(where: normalized.contains)
     }
 
     private func looksLikePromptResponse(_ normalized: String) -> Bool {
@@ -2074,22 +2161,122 @@ struct TranscriptEditValidator: Sendable {
             || normalized.hasPrefix("here's ")
     }
 
-    private func hasUnexpectedSymbols(source: String, candidate: String) -> Bool {
-        let sourceSymbols = symbolCounts(in: source)
-        let candidateSymbols = symbolCounts(in: candidate)
-        return candidateSymbols.contains { symbol, count in
-            count > sourceSymbols[symbol, default: 0]
-        }
+    private func containsPromptResponsePhrase(_ normalized: String) -> Bool {
+        [
+            "sure,", "sure —", "sure—", "certainly,", "here is ", "here's "
+        ].contains(where: normalized.contains)
     }
 
-    private func symbolCounts(in text: String) -> [Unicode.Scalar: Int] {
-        text.unicodeScalars.reduce(into: [:]) { counts, scalar in
+    private func hasUnexpectedSymbols(source: String, candidate: String) -> Bool {
+        symbolAnchors(in: source) != symbolAnchors(in: candidate)
+    }
+
+    private func hasPathologicalPunctuation(source: String, candidate: String) -> Bool {
+        let sourceStats = punctuationStats(in: source)
+        let candidateStats = punctuationStats(in: candidate)
+        let maximumAddedPunctuation = max(32, tokens(in: source).count)
+        let maximumRun = max(8, sourceStats.longestRun)
+        return candidateStats.count > sourceStats.count + maximumAddedPunctuation
+            || candidateStats.longestRun > maximumRun
+    }
+
+    private func punctuationStats(in text: String) -> PunctuationStats {
+        var count = 0
+        var currentRun = 0
+        var longestRun = 0
+        for scalar in text.unicodeScalars {
             switch scalar.properties.generalCategory {
-            case .currencySymbol, .modifierSymbol, .otherSymbol:
-                counts[scalar, default: 0] += 1
+            case .connectorPunctuation, .dashPunctuation, .openPunctuation,
+                 .closePunctuation, .initialPunctuation, .finalPunctuation,
+                 .otherPunctuation:
+                count += 1
+                currentRun += 1
+                longestRun = max(longestRun, currentRun)
+            default:
+                currentRun = 0
+            }
+        }
+        return PunctuationStats(count: count, longestRun: longestRun)
+    }
+
+    private func symbolAnchors(in text: String) -> [SymbolAnchor] {
+        let textTokens = tokens(in: text)
+        var anchors: [SymbolAnchor] = []
+        var index = text.unicodeScalars.startIndex
+        while index < text.unicodeScalars.endIndex {
+            let scalar = text.unicodeScalars[index]
+            let next = text.unicodeScalars.index(after: index)
+            switch scalar.properties.generalCategory {
+            case .currencySymbol, .mathSymbol, .modifierSymbol, .otherSymbol:
+                let range = NSRange(index..<next, in: text)
+                let previousIndex = textTokens.lastIndex(where: {
+                    NSMaxRange($0.range) <= range.location
+                })
+                let followingIndex = textTokens.firstIndex(where: {
+                    $0.range.location >= NSMaxRange(range)
+                })
+                anchors.append(SymbolAnchor(
+                    scalar: scalar.value,
+                    previousToken: canonicalSymbolNeighbor(
+                        in: textTokens,
+                        at: previousIndex,
+                        extendingToward: -1
+                    ),
+                    nextToken: canonicalSymbolNeighbor(
+                        in: textTokens,
+                        at: followingIndex,
+                        extendingToward: 1
+                    )
+                ))
             default:
                 break
             }
+            index = next
+        }
+        return anchors
+    }
+
+    private func canonicalSymbolNeighbor(
+        in tokens: [Token],
+        at index: Int?,
+        extendingToward direction: Int
+    ) -> String? {
+        guard let index else { return nil }
+        for length in stride(from: 3, through: 1, by: -1) {
+            let range: ClosedRange<Int>
+            if direction < 0 {
+                range = (index - length + 1)...index
+            } else {
+                range = index...(index + length - 1)
+            }
+            guard tokens.indices.contains(range.lowerBound),
+                  tokens.indices.contains(range.upperBound) else { continue }
+            let phrase = range.map { tokens[$0].normalized }.joined(separator: " ")
+            if let canonical = canonicalApprovedNormalization(phrase) {
+                return canonical
+            }
+        }
+        return tokens[index].normalized
+    }
+
+    private func canonicalApprovedNormalization(_ phrase: String) -> String? {
+        switch phrase {
+        case "data set", "dataset":
+            return "dataset"
+        case "gonna", "going to":
+            return "going to"
+        case "wanna", "want to":
+            return "want to"
+        case "like", "which":
+            return "relative pronoun"
+        case "like have", "which have":
+            return "relative pronoun have"
+        case "like has", "which has":
+            return "relative pronoun has"
+        case "do an action", "perform an action", "trigger an action":
+            return "perform an action"
+        default:
+            return nil
         }
     }
 

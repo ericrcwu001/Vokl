@@ -138,10 +138,12 @@ class ShortcutManager {
                 return
             }
 
-            let cursorPosition = FocusUtils.getCurrentCursorPosition()
+            // Prefer the focused caret when it is available. Passing the mouse
+            // position here made it indistinguishable from focus and could put
+            // the recording UI on an unrelated display.
             let indicatorPoint = FocusUtils.getCaretRect().map {
                 FocusUtils.convertAXPointToCocoa($0.origin)
-            } ?? cursorPosition
+            }
             let vm = IndicatorWindowManager.shared.show(nearPoint: indicatorPoint)
             vm.startRecording(semanticEditingOverride: trigger.semanticEditingOverride)
             self.activeVm = vm

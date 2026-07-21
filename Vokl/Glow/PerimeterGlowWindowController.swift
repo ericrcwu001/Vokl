@@ -59,6 +59,10 @@ final class PerimeterGlowWindowController {
         )
     }
 
+    func reposition(on screen: NSScreen) {
+        positionWindow(on: screen)
+    }
+
     func updateVoiceActivity(level: Double) {
         viewModel.updateVoiceLevel(level, now: Date())
     }

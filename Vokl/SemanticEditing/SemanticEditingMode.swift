@@ -53,8 +53,8 @@ enum SemanticEditingMode: String, CaseIterable, Identifiable, Sendable {
 struct SemanticEditingPolicy: Sendable, Equatable {
     let mode: SemanticEditingMode
     let removeFillerWords: Bool
-    let maximumChangedTokenFraction: Double
-    let minimumOrderedCoverage: Double
+    /// Resource circuit breaker only. Semantic acceptance is decided per edit
+    /// operation; proven-safe edits do not consume an aggregate percentage.
     let maximumRawExpansion: Double
     let protectsQuotedTextExactly: Bool
     let protectsPerspective: Bool
@@ -68,9 +68,7 @@ struct SemanticEditingPolicy: Sendable, Equatable {
             return SemanticEditingPolicy(
                 mode: mode,
                 removeFillerWords: removeFillerWords,
-                maximumChangedTokenFraction: 0.30,
-                minimumOrderedCoverage: 0.70,
-                maximumRawExpansion: 1.60,
+                maximumRawExpansion: 2.50,
                 protectsQuotedTextExactly: true,
                 protectsPerspective: false
             )
@@ -78,9 +76,7 @@ struct SemanticEditingPolicy: Sendable, Equatable {
             return SemanticEditingPolicy(
                 mode: mode,
                 removeFillerWords: removeFillerWords,
-                maximumChangedTokenFraction: 0.20,
-                minimumOrderedCoverage: 0.80,
-                maximumRawExpansion: 1.35,
+                maximumRawExpansion: 2.50,
                 protectsQuotedTextExactly: true,
                 protectsPerspective: false
             )
@@ -88,9 +84,7 @@ struct SemanticEditingPolicy: Sendable, Equatable {
             return SemanticEditingPolicy(
                 mode: mode,
                 removeFillerWords: removeFillerWords,
-                maximumChangedTokenFraction: 0.12,
-                minimumOrderedCoverage: 0.90,
-                maximumRawExpansion: 1.20,
+                maximumRawExpansion: 2.50,
                 protectsQuotedTextExactly: false,
                 protectsPerspective: true
             )
