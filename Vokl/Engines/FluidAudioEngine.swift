@@ -1,9 +1,12 @@
 import Foundation
 import AVFoundation
 import FluidAudio
+import NaturalLanguage
 
 class FluidAudioEngine: TranscriptionEngine {
     var engineName: String { "FluidAudio" }
+
+    private let configuredModelVersion: String?
     
     private var asrManager: AsrManager?
     private var loadedModelIsEnglishOnly = false
@@ -15,9 +18,14 @@ class FluidAudioEngine: TranscriptionEngine {
     var isModelLoaded: Bool {
         asrManager != nil
     }
+
+    init(modelVersion: String? = nil) {
+        self.configuredModelVersion = modelVersion
+    }
     
     func initialize() async throws {
-        let versionString = AppPreferences.shared.fluidAudioModelVersion
+        let versionString = configuredModelVersion
+            ?? AppPreferences.shared.fluidAudioModelVersion
         let version: AsrModelVersion = versionString == "v2" ? .v2 : .v3
         
         let models = try await AsrModels.downloadAndLoad(version: version)
@@ -82,7 +90,16 @@ class FluidAudioEngine: TranscriptionEngine {
         var decoderState = try TdtDecoderState(decoderLayers: await asrManager.decoderLayerCount)
         let result: ASRResult
         do {
-            result = try await asrManager.transcribe(url, decoderState: &decoderState)
+            let languageCode = Locale(identifier: settings.selectedLanguage)
+                .language.languageCode?.identifier
+            let languageHint = settings.selectedLanguage == "auto"
+                ? nil
+                : languageCode.flatMap(Language.init(rawValue:))
+            result = try await asrManager.transcribe(
+                url,
+                decoderState: &decoderState,
+                language: languageHint
+            )
         } catch {
             await asrManager.reset()
             throw error
@@ -106,11 +123,16 @@ class FluidAudioEngine: TranscriptionEngine {
         
         onProgressUpdate?(1.0)
         
+        let languageMetadata = Self.resolvedLanguageMetadata(
+            text: processedText,
+            settings: settings,
+            loadedModelIsEnglishOnly: loadedModelIsEnglishOnly
+        )
         return EngineTranscript(
             text: processedText,
             detectedSpeech: !processedText.isEmpty,
-            outputLanguageCode: loadedModelIsEnglishOnly ? "en" : nil,
-            localeProvenance: loadedModelIsEnglishOnly ? .engineKnown : .unknown,
+            outputLanguageCode: languageMetadata.code,
+            localeProvenance: languageMetadata.provenance,
             confidence: result.confidence,
             tokenEvidence: result.tokenTimings?.map {
                 EngineTranscriptTokenEvidence(
@@ -121,6 +143,30 @@ class FluidAudioEngine: TranscriptionEngine {
                 )
             } ?? []
         )
+    }
+
+    static func resolvedLanguageMetadata(
+        text: String,
+        settings: Settings,
+        loadedModelIsEnglishOnly: Bool
+    ) -> (code: String?, provenance: TranscriptLocaleProvenance) {
+        if loadedModelIsEnglishOnly {
+            return ("en", .engineKnown)
+        }
+        if settings.selectedLanguage != "auto" {
+            let code = Locale(identifier: settings.selectedLanguage)
+                .language.languageCode?.identifier
+            return (code ?? settings.selectedLanguage, .explicit)
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, .unknown)
+        }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        guard let language = recognizer.dominantLanguage else {
+            return (nil, .unknown)
+        }
+        return (language.rawValue, .textInferred)
     }
     
     func cancelTranscription() {

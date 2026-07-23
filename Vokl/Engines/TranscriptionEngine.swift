@@ -5,7 +5,20 @@ enum TranscriptLocaleProvenance: Sendable, Equatable {
     case explicit
     case translated
     case engineKnown
+    /// Inferred from finalized transcript text rather than emitted by the ASR
+    /// engine. This is useful display metadata but is not authoritative enough
+    /// to activate language-specific semantic cleanup.
+    case textInferred
     case unknown
+
+    var permitsLanguageSpecificSemanticEditing: Bool {
+        switch self {
+        case .explicit, .translated, .engineKnown:
+            return true
+        case .textInferred, .unknown:
+            return false
+        }
+    }
 }
 
 struct EngineTranscriptTokenEvidence: Sendable, Equatable {
@@ -13,6 +26,24 @@ struct EngineTranscriptTokenEvidence: Sendable, Equatable {
     let confidence: Float
     let startTime: TimeInterval
     let endTime: TimeInterval
+    /// Reserved for engines that expose real recognition alternatives. Empty
+    /// for current Whisper and FluidAudio adapters; empty evidence never grants
+    /// an engine-backed correction.
+    let alternatives: [String]
+
+    init(
+        token: String,
+        confidence: Float,
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        alternatives: [String] = []
+    ) {
+        self.token = token
+        self.confidence = confidence
+        self.startTime = startTime
+        self.endTime = endTime
+        self.alternatives = alternatives
+    }
 }
 
 struct EngineTranscript: Sendable, Equatable {

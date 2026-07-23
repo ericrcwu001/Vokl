@@ -614,8 +614,14 @@ struct Settings: Sendable {
     var semanticEditingEnabled: Bool
     var semanticEditingMode: SemanticEditingMode
     var semanticEditingGlossary: [String]
+    /// Internal rollout/rollback selection captured per request. There is no
+    /// user-facing control until v5 has passed its release gates.
+    var semanticEditingPipelineVersion: SemanticEditingPipelineSelection
     var selectedEngine: String
     var fluidAudioModelVersion: String
+    /// Captured with each request so regeneration can load the same Whisper
+    /// model without mutating the user's current global preference.
+    var whisperModelPath: String?
     
     var isAsianLanguage: Bool {
         Settings.asianLanguages.contains(selectedLanguage)
@@ -644,8 +650,10 @@ struct Settings: Sendable {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        self.semanticEditingPipelineVersion = prefs.semanticEditingPipelineVersion
         self.selectedEngine = prefs.selectedEngine
         self.fluidAudioModelVersion = prefs.fluidAudioModelVersion
+        self.whisperModelPath = prefs.selectedWhisperModelPath ?? prefs.selectedModelPath
     }
 }
 

@@ -73,6 +73,12 @@ enum ProtectedTranscriptSpanDetector {
             )
         ),
         Expression(
+            kind: .code,
+            regex: try! NSRegularExpression(
+                pattern: #"(?<![\p{L}\p{N}_])(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*(?:<[^<>\r\n]+>)?\([^()\r\n]{0,160}\)"#
+            )
+        ),
+        Expression(
             kind: .placeholder,
             regex: try! NSRegularExpression(
                 pattern: #"<[\p{L}_][\p{L}\p{N}_.-]*>|\{[\p{L}_][^{}\n]*\}|\[[\p{L}_][^\[\]\n]*\]"#
@@ -106,13 +112,9 @@ enum ProtectedTranscriptSpanDetector {
     ]
 
     private static let spokenNumberExpression = try! NSRegularExpression(
-        pattern: #"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[-\s]+(?:and[-\s]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))+\b"#,
+        pattern: #"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[-\s]+(?:and[-\s]+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))*\b"#,
         options: [.caseInsensitive]
     )
-
-    private static let numberScales: Set<String> = [
-        "hundred", "thousand", "million", "billion", "trillion"
-    ]
 
     static func spans(in text: String) -> [ProtectedTranscriptSpan] {
         let nsText = text as NSString
@@ -121,7 +123,7 @@ enum ProtectedTranscriptSpanDetector {
             expression.regex.matches(in: text, range: fullRange).map { match in
                 ProtectedTranscriptSpan(
                     range: match.range,
-                    literal: normalizedLiteral(
+                    literal: canonicalLiteral(
                         nsText.substring(with: match.range),
                         kind: expression.kind
                     ),
@@ -159,13 +161,8 @@ enum ProtectedTranscriptSpanDetector {
         nsText: NSString,
         range: NSRange
     ) -> [ProtectedTranscriptSpan] {
-        spokenNumberExpression.matches(in: text, range: range).compactMap { match in
+        spokenNumberExpression.matches(in: text, range: range).map { match in
             let surface = nsText.substring(with: match.range)
-            let words = surface
-                .lowercased()
-                .split(whereSeparator: { $0.isWhitespace || $0 == "-" })
-                .map(String.init)
-            guard words.contains(where: numberScales.contains) else { return nil }
             return ProtectedTranscriptSpan(
                 range: match.range,
                 literal: surface,
@@ -174,7 +171,11 @@ enum ProtectedTranscriptSpanDetector {
         }
     }
 
-    private static func normalizedLiteral(
+    /// Canonical persisted literal for a protected source range. URL ranges
+    /// intentionally retain terminal sentence punctuation and balanced
+    /// delimiters so edits cannot consume them, while identity records bind
+    /// the protected URL surface without that surrounding punctuation.
+    static func canonicalLiteral(
         _ literal: String,
         kind: ProtectedTranscriptSpanKind
     ) -> String {

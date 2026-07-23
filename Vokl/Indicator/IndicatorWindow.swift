@@ -23,6 +23,7 @@ class IndicatorViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let coordinator: RecordingCoordinator
     private var observedTerminalEventID: UUID?
+    private var copiedBecauseTargetChanged = false
 
     convenience init() {
         self.init(coordinator: .shared)
@@ -59,6 +60,12 @@ class IndicatorViewModel: ObservableObject {
                 self.observedTerminalEventID = event.id
                 switch event.kind {
                 case .completed(let editingResult):
+                    if self.copiedBecauseTargetChanged {
+                        self.copiedBecauseTargetChanged = false
+                        self.terminalMessage = "Transcript copied — original app is no longer focused"
+                        self.scheduleHide(after: 2.2)
+                        return
+                    }
                     switch editingResult {
                     case .none:
                         self.scheduleHide(after: 0.15)
@@ -83,6 +90,15 @@ class IndicatorViewModel: ObservableObject {
                 case .cancelled:
                     self.scheduleHide(after: 0)
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(
+            for: TranscriptDeliveryService.targetChangedNotification
+        )
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.copiedBecauseTargetChanged = true
             }
             .store(in: &cancellables)
 
@@ -126,6 +142,8 @@ class IndicatorViewModel: ObservableObject {
     func startRecording(
         semanticEditingOverride: SemanticEditingSessionOverride? = nil
     ) {
+        terminalMessage = nil
+        copiedBecauseTargetChanged = false
         if !coordinator.start(
             origin: .shortcut,
             semanticEditingOverride: semanticEditingOverride
@@ -233,10 +251,23 @@ struct IndicatorWindow: View {
                     RecordingIndicator(isBlinking: viewModel.isBlinking)
                         .frame(width: 24)
                     
-                    Text(viewModel.partialTranscript.isEmpty ? "Recording..." : viewModel.partialTranscript)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.head)
+                    if viewModel.partialTranscript.isEmpty {
+                        Text("Recording...")
+                            .font(.system(size: 13, weight: .semibold))
+                    } else {
+                        Text("Live preview")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(Capsule())
+
+                        Text(viewModel.partialTranscript)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
 
                     if let mode = viewModel.semanticEditingMode {
                         profileBadge(mode)

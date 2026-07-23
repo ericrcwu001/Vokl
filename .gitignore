@@ -123,6 +123,12 @@ default.profraw
 Vokl.dmg.sha256
 dev_config.json
 
+# Private semantic-editing fixtures contain personal transcript text. Keep the
+# ignored directory outside filesystem-synchronized Xcode target roots.
+/.vokl-private-fixtures/
+/.vokl-run-on-device-semantic-smoke
+/.vokl-run-on-device-semantic-shadow
+
 # Local build and design artifacts
 /build-*/
 /output/
