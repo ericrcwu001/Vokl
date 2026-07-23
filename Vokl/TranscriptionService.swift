@@ -1,8 +1,22 @@
 import Foundation
 
+struct TranscriptionEngineConfiguration: Sendable, Equatable {
+    let identifier: String
+    let fluidAudioModelVersion: String
+    let whisperModelPath: String?
+
+    init(settings: Settings) {
+        self.identifier = settings.selectedEngine
+        self.fluidAudioModelVersion = settings.fluidAudioModelVersion
+        self.whisperModelPath = settings.whisperModelPath
+    }
+}
+
 @MainActor
 class TranscriptionService: ObservableObject {
-    typealias EngineFactory = @Sendable (String) async -> any TranscriptionEngine
+    typealias EngineFactory = @Sendable (
+        TranscriptionEngineConfiguration
+    ) async -> any TranscriptionEngine
 
     static let shared = TranscriptionService()
 
@@ -17,6 +31,9 @@ class TranscriptionService: ObservableObject {
     @Published private(set) var processingStage: TranscriptionProcessingStage = .idle
 
     private var currentEngine: (any TranscriptionEngine)?
+    private var loadedEngineConfiguration: TranscriptionEngineConfiguration?
+    private var loadingEngineConfiguration: TranscriptionEngineConfiguration?
+    private var desiredEngineConfiguration: TranscriptionEngineConfiguration?
     private var transcriptionTask: Task<TranscriptionOutcome, Error>?
     private var activeRequestID: UUID?
     private var activeWhisperPreviewID: UUID?
@@ -47,19 +64,22 @@ class TranscriptionService: ObservableObject {
     ) {
         self.processingPipeline = processingPipeline
         self.idleUnloadNanoseconds = idleUnloadNanoseconds
-        self.engineFactory = engineFactory ?? { selectedEngine in
-            if selectedEngine == "fluidaudio" {
-                return FluidAudioEngine()
+        self.engineFactory = engineFactory ?? { configuration in
+            if configuration.identifier == "fluidaudio" {
+                return FluidAudioEngine(
+                    modelVersion: configuration.fluidAudioModelVersion
+                )
             }
-            return WhisperEngine()
+            return WhisperEngine(modelPath: configuration.whisperModelPath)
         }
     }
 
     /// Starts loading the selected model while the user is speaking. Repeated
     /// calls share one load and never create parallel model instances.
-    func prepareForRecording() {
+    func prepareForRecording(settings: Settings = Settings()) {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
+        selectEngineConfiguration(TranscriptionEngineConfiguration(settings: settings))
         isPreparingForRecording = true
         engineLoadRequested = true
         lastEngineLoadError = nil
@@ -89,7 +109,9 @@ class TranscriptionService: ObservableObject {
             }
         }
 
-        let engine = try await ensureEngineLoaded()
+        let engine = try await ensureEngineLoaded(
+            configuration: TranscriptionEngineConfiguration(settings: settings)
+        )
         try Task.checkCancellation()
         guard activeWhisperPreviewID == previewID,
               isPreparingForRecording,
@@ -193,7 +215,9 @@ class TranscriptionService: ObservableObject {
             }
         }
 
-        let engine = try await ensureEngineLoaded()
+        let engine = try await ensureEngineLoaded(
+            configuration: TranscriptionEngineConfiguration(settings: settings)
+        )
         guard activeRequestID == requestID,
               !cancelledRequestIDs.contains(requestID) else {
             throw CancellationError()
@@ -282,8 +306,11 @@ class TranscriptionService: ObservableObject {
         }
     }
 
-    private func ensureEngineLoaded() async throws -> any TranscriptionEngine {
-        if let currentEngine {
+    private func ensureEngineLoaded(
+        configuration: TranscriptionEngineConfiguration
+    ) async throws -> any TranscriptionEngine {
+        selectEngineConfiguration(configuration)
+        if let currentEngine, loadedEngineConfiguration == configuration {
             return currentEngine
         }
 
@@ -312,10 +339,23 @@ class TranscriptionService: ObservableObject {
             }
         }
 
-        guard let currentEngine else {
+        guard let currentEngine, loadedEngineConfiguration == configuration else {
             throw TranscriptionError.contextInitializationFailed
         }
         return currentEngine
+    }
+
+    private func selectEngineConfiguration(
+        _ configuration: TranscriptionEngineConfiguration
+    ) {
+        let loadedMismatch = currentEngine != nil
+            && loadedEngineConfiguration != configuration
+        let loadingMismatch = engineLoadCoordinatorTask != nil
+            && loadingEngineConfiguration != configuration
+        if loadedMismatch || loadingMismatch {
+            invalidateEngineNow()
+        }
+        desiredEngineConfiguration = configuration
     }
 
     private func startEngineLoadIfNeeded() {
@@ -323,13 +363,15 @@ class TranscriptionService: ObservableObject {
               currentEngine == nil,
               engineLoadCoordinatorTask == nil else { return }
 
-        let selectedEngine = AppPreferences.shared.selectedEngine
+        let configuration = desiredEngineConfiguration
+            ?? TranscriptionEngineConfiguration(settings: Settings())
         let generation = engineGeneration
         let loadID = UUID()
         let previousCleanup = engineCleanupTask
         let factory = engineFactory
 
         activeEngineLoadID = loadID
+        loadingEngineConfiguration = configuration
         isLoading = true
 
         let construction = Task.detached(priority: .userInitiated) {
@@ -338,7 +380,7 @@ class TranscriptionService: ObservableObject {
             }
             try Task.checkCancellation()
 
-            let engine = await factory(selectedEngine)
+            let engine = await factory(configuration)
             do {
                 try await engine.initialize()
                 try Task.checkCancellation()
@@ -358,12 +400,18 @@ class TranscriptionService: ObservableObject {
                 }
                 return
             }
-            self.completeEngineLoad(result, generation: generation, loadID: loadID)
+            self.completeEngineLoad(
+                result,
+                configuration: configuration,
+                generation: generation,
+                loadID: loadID
+            )
         }
     }
 
     private func completeEngineLoad(
         _ result: Result<any TranscriptionEngine, Error>,
+        configuration: TranscriptionEngineConfiguration,
         generation: Int,
         loadID: UUID
     ) {
@@ -377,9 +425,12 @@ class TranscriptionService: ObservableObject {
         activeEngineLoadID = nil
         engineConstructionTask = nil
         engineLoadCoordinatorTask = nil
+        loadingEngineConfiguration = nil
         isLoading = false
 
-        guard generation == engineGeneration, engineLoadRequested else {
+        guard generation == engineGeneration,
+              engineLoadRequested,
+              desiredEngineConfiguration == configuration else {
             if case .success(let engine) = result {
                 enqueueCleanup(of: engine)
             }
@@ -390,6 +441,7 @@ class TranscriptionService: ObservableObject {
         switch result {
         case .success(let engine):
             currentEngine = engine
+            loadedEngineConfiguration = configuration
             engineLoadRequested = false
             lastEngineLoadError = nil
             if !isPreparingForRecording {
@@ -413,6 +465,7 @@ class TranscriptionService: ObservableObject {
 
         if let currentEngine {
             self.currentEngine = nil
+            loadedEngineConfiguration = nil
             enqueueCleanup(of: currentEngine)
         }
 

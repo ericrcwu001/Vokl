@@ -147,6 +147,24 @@ final class AppPreferences {
     @UserDefault(key: "semanticEditingGlossary", defaultValue: "")
     var semanticEditingGlossary: String
 
+    /// Hidden rollout/rollback flag. It is intentionally not exposed in the
+    /// user-facing settings UI; internal builds can persist `prompt-v4-rewrite`
+    /// to roll back or `prompt-v5-ops-shadow` for background shadow evaluation.
+    @UserDefault(
+        key: "internalSemanticEditingPipelineVersion",
+        defaultValue: SemanticEditingPipelineSelection.productionDefault.rawValue
+    )
+    private var semanticEditingPipelineVersionRawValue: String
+
+    var semanticEditingPipelineVersion: SemanticEditingPipelineSelection {
+        get {
+            SemanticEditingPipelineSelection.storedValue(
+                semanticEditingPipelineVersionRawValue
+            )
+        }
+        set { semanticEditingPipelineVersionRawValue = newValue.rawValue }
+    }
+
     var semanticEditingLanguageCode: String? {
         if selectedEngine == "whisper" {
             if translateToEnglish { return "en" }

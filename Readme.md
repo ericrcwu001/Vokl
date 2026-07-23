@@ -50,6 +50,10 @@ Recording brings up a subtle perimeter glow that responds to microphone level, p
 
 Recordings started from the app and from global shortcuts now share the same lifecycle, live preview, cancellation behavior, transcription pipeline, semantic editing, history update, and paste delivery. The result is less hidden state and clearer feedback when something is still processing or has fallen back safely.
 
+### History you can trust and inspect
+
+Vokl keeps the settings and processing outcome associated with each recording. You can inspect semantic-editing details, distinguish a full edit from a safe fallback, and regenerate a recording with either its original settings or your current ones. Cancellation, history updates, and delivery back to the target app are coordinated so stale work does not overwrite a newer result.
+
 ## The OpenSuperWhisper foundation
 
 Vokl continues to build on the original project’s core capabilities:
@@ -97,6 +101,11 @@ xcodebuild test \
   -scheme Vokl \
   -destination 'platform=macOS,arch=arm64'
 ```
+
+## Project documentation
+
+- [Changelog](CHANGELOG.md) for release-by-release product and engineering updates.
+- [Semantic-editing release evidence](docs/semantic-editing-release-evidence.md) for fixture governance, privacy rules, and release-gate details.
 
 ## Status
 

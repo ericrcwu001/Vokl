@@ -11,6 +11,135 @@ import KeyboardShortcuts
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Combines database pages with already-observed committed rows. A delayed
+/// fetch can add older rows, but it can never replace a larger revision for the
+/// same recording.
+struct RecordingHistoryRevisionMerger {
+    static func newest(
+        existing: Recording?,
+        candidate: Recording
+    ) -> Recording {
+        guard let existing else { return candidate }
+        return candidate.revision > existing.revision ? candidate : existing
+    }
+
+    static func merge(
+        current: [Recording],
+        fetched: [Recording]
+    ) -> [Recording] {
+        var rowsByID: [UUID: Recording] = [:]
+        for row in current + fetched {
+            rowsByID[row.id] = newest(
+                existing: rowsByID[row.id],
+                candidate: row
+            )
+        }
+        return rowsByID.values.sorted {
+            if $0.timestamp == $1.timestamp {
+                return $0.id.uuidString < $1.id.uuidString
+            }
+            return $0.timestamp > $1.timestamp
+        }
+    }
+}
+
+struct SemanticEditingBadgePresentation: Equatable {
+    let label: String
+    let isWarning: Bool
+}
+
+enum SemanticEditingHistoryPresentation {
+    static func diagnostics(from data: Data?) -> SemanticEditingDiagnostics? {
+        guard let data,
+              let diagnostics = try? JSONDecoder().decode(
+                  SemanticEditingDiagnostics.self,
+                  from: data
+              ), (1...5).contains(diagnostics.schemaVersion) else {
+            return nil
+        }
+        if let snapshot = diagnostics.requestSnapshot,
+           !snapshot.isReplayComplete {
+            return nil
+        }
+        return diagnostics
+    }
+
+    static func badge(
+        outcome: String?,
+        diagnosticsDecodeFailed: Bool = false
+    ) -> SemanticEditingBadgePresentation? {
+        if diagnosticsDecodeFailed {
+            return SemanticEditingBadgePresentation(
+                label: "Diagnostics unavailable",
+                isWarning: true
+            )
+        }
+        guard let outcome else { return nil }
+        switch outcome {
+        case "disabled":
+            return nil
+        case "edited":
+            return SemanticEditingBadgePresentation(label: "Edited", isWarning: false)
+        case "unchangedClean":
+            return SemanticEditingBadgePresentation(label: "Clean", isWarning: false)
+        case "degraded.residualWork":
+            return SemanticEditingBadgePresentation(label: "Residual work", isWarning: true)
+        case "degraded.partialChunkFailure":
+            return SemanticEditingBadgePresentation(label: "Partial fallback", isWarning: true)
+        case "degraded.baselineOnly":
+            return SemanticEditingBadgePresentation(label: "Baseline only", isWarning: true)
+        case "fullyRestored", "partiallyRestored":
+            return SemanticEditingBadgePresentation(label: "Sanitized", isWarning: false)
+        case "unchanged":
+            return SemanticEditingBadgePresentation(label: "Legacy unchanged", isWarning: false)
+        default:
+            if outcome.hasPrefix("fallback.") || outcome.hasPrefix("notEligible.") {
+                return SemanticEditingBadgePresentation(label: "Baseline", isWarning: true)
+            }
+            return SemanticEditingBadgePresentation(label: "Unknown outcome", isWarning: true)
+        }
+    }
+
+    static func rejectionLines(
+        diagnostics: SemanticEditingDiagnostics
+    ) -> [String] {
+        var lines: [String] = []
+        var seen = Set<String>()
+        func appendUnique(_ line: String) {
+            guard seen.insert(line).inserted else { return }
+            lines.append(line)
+        }
+
+        for record in diagnostics.rejectedOperationRecords {
+            appendUnique(
+                "Operation \(record.operationID) · \(record.rejectionCode ?? "ops.rejected")"
+            )
+        }
+        for proposal in diagnostics.asrProposalRecords where !proposal.accepted {
+            let atomIDs = proposal.sourceAtomIDs.map(String.init).joined(separator: ",")
+            appendUnique("ASR atoms [\(atomIDs)] · \(proposal.decisionCode)")
+        }
+        for detail in diagnostics.rejected {
+            if let operationID = detail.operationID {
+                appendUnique("Operation \(operationID) · \(detail.code)")
+            } else if detail.code.hasPrefix("asr.") {
+                appendUnique("ASR · \(detail.code)")
+            } else if detail.code.hasPrefix("format.") {
+                let numericGap = detail.detail.flatMap { value in
+                    value.allSatisfy(\.isNumber) ? value : nil
+                }
+                appendUnique(
+                    "Formatting\(numericGap.map { " gap \($0)" } ?? "") · \(detail.code)"
+                )
+            } else {
+                let chunk = detail.chunkIndex.map { " chunk \($0)" } ?? ""
+                appendUnique("Diagnostic\(chunk) · \(detail.code)")
+            }
+        }
+        return lines
+    }
+}
+
 @MainActor
 class ContentViewModel: ObservableObject {
     @Published var transcriptionService = TranscriptionService.shared
@@ -25,6 +154,8 @@ class ContentViewModel: ObservableObject {
     private var currentPage = 0
     private let pageSize = 100
     private var currentSearchQuery = ""
+    private var loadGeneration: UInt64 = 0
+    private var latestCommittedRows: [UUID: Recording] = [:]
     private let recordingCoordinator = RecordingCoordinator.shared
     private var cancellables = Set<AnyCancellable>()
     
@@ -42,9 +173,11 @@ class ContentViewModel: ObservableObject {
     var recordingDuration: TimeInterval { recordingCoordinator.recordingDuration }
     
     func loadInitialData() {
+        loadGeneration &+= 1
         currentSearchQuery = ""
         currentPage = 0
         canLoadMore = true
+        isLoadingMore = false
         recordings = []
         loadMore()
     }
@@ -58,6 +191,7 @@ class ContentViewModel: ObservableObject {
         let limit = pageSize
         let query = currentSearchQuery
         let offset = page * limit
+        let generation = loadGeneration
         
         
         Task {
@@ -69,62 +203,85 @@ class ContentViewModel: ObservableObject {
             }
             
             
-            await MainActor.run {
-                defer {
-                    self.isLoadingMore = false
-                }
-                
-                // Ensure we are still consistent with the request (basic check)
-                guard self.currentSearchQuery == query else { 
-                    return 
-                }
-                
-                if page == 0 {
-                    self.recordings = newRecordings
-                } else {
-                    self.recordings.append(contentsOf: newRecordings)
-                }
-                
-                if newRecordings.count < limit {
-                    self.canLoadMore = false
-                } else {
-                    self.currentPage += 1
-                }
+            guard self.loadGeneration == generation,
+                  self.currentSearchQuery == query else { return }
+            defer { self.isLoadingMore = false }
+
+            let revisionSafeRows = newRecordings.compactMap { fetched -> Recording? in
+                let candidate = RecordingHistoryRevisionMerger.newest(
+                    existing: self.latestCommittedRows[fetched.id],
+                    candidate: fetched
+                )
+                self.latestCommittedRows[fetched.id] = candidate
+                return self.matchesCurrentSearch(candidate) ? candidate : nil
+            }
+            self.recordings = RecordingHistoryRevisionMerger.merge(
+                current: self.recordings,
+                fetched: revisionSafeRows
+            )
+
+            if newRecordings.count < limit {
+                self.canLoadMore = false
+            } else {
+                self.currentPage += 1
             }
         }
     }
     
     func search(query: String) {
+        loadGeneration &+= 1
         currentSearchQuery = query
         currentPage = 0
         canLoadMore = true
+        isLoadingMore = false
         recordings = []
         loadMore()
     }
     
-    func handleProgressUpdate(id: UUID, transcription: String?, progress: Float, status: RecordingStatus, isRegeneration: Bool?) {
-        if let index = recordings.firstIndex(where: { $0.id == id }) {
-            if let transcription = transcription {
-                recordings[index].transcription = transcription
-            }
-            recordings[index].progress = progress
-            recordings[index].status = status
-            if let isRegeneration = isRegeneration {
-                recordings[index].isRegeneration = isRegeneration
-            }
+    func handleRecordingChange(_ change: RecordingChange) {
+        let id = change.recording.id
+        guard change.revision > latestCommittedRows[id]?.revision ?? -1 else {
+            return
         }
+        latestCommittedRows[id] = change.recording
+
+        guard matchesCurrentSearch(change.recording) else {
+            recordings.removeAll { $0.id == id }
+            return
+        }
+        recordings = RecordingHistoryRevisionMerger.merge(
+            current: recordings,
+            fetched: [change.recording]
+        )
+    }
+
+    private func matchesCurrentSearch(_ recording: Recording) -> Bool {
+        currentSearchQuery.isEmpty || recording.transcription.range(
+            of: currentSearchQuery,
+            options: [.caseInsensitive, .diacriticInsensitive]
+        ) != nil
     }
     
     func deleteRecording(_ recording: Recording) {
-        recordingStore.deleteRecording(recording)
-        if let index = recordings.firstIndex(where: { $0.id == recording.id }) {
-            recordings.remove(at: index)
+        Task {
+            do {
+                try await transcriptionQueue.cancelAndDeleteRecording(recording)
+                recordings.removeAll { $0.id == recording.id }
+            } catch {
+                print("Failed to delete recording: \(error)")
+            }
         }
     }
     
     func deleteAllRecordings() {
-        recordingStore.deleteAllRecordings()
-        recordings.removeAll()
+        Task {
+            do {
+                try await transcriptionQueue.cancelAndDeleteAllRecordings()
+                recordings.removeAll()
+            } catch {
+                print("Failed to delete all recordings: \(error)")
+            }
+        }
     }
 
     var isRecording: Bool {
@@ -149,6 +306,7 @@ struct ContentView: View {
     @State private var debouncedSearchText = ""
     @State private var showDeleteConfirmation = false
     @State private var searchTask: Task<Void, Never>? = nil
+    @State private var regenerationError: RecordingRegenerationError?
 
     private var currentShortcutDescription: String {
         let modifierKey = ModifierKey(rawValue: AppPreferences.shared.modifierOnlyHotkey) ?? .none
@@ -298,9 +456,20 @@ struct ContentView: View {
                                         onDelete: {
                                             viewModel.deleteRecording(recording)
                                         },
-                                        onRegenerate: {
+                                        onRegenerate: { settingsPolicy in
                                             Task {
-                                                await TranscriptionQueue.shared.requeueRecording(recording)
+                                                do {
+                                                    try await TranscriptionQueue.shared.requeueRecording(
+                                                        recording,
+                                                        settingsPolicy: settingsPolicy
+                                                    )
+                                                } catch let error as RecordingRegenerationError {
+                                                    regenerationError = error
+                                                } catch {
+                                                    regenerationError = .preparationFailed(
+                                                        recordingID: recording.id
+                                                    )
+                                                }
                                             }
                                         }
                                     )
@@ -462,22 +631,9 @@ struct ContentView: View {
         .onAppear {
             viewModel.loadInitialData()
         }
-        .onReceive(NotificationCenter.default.publisher(for: RecordingStore.recordingProgressDidUpdateNotification)) { notification in
-            guard let userInfo = notification.userInfo,
-                  let id = userInfo["id"] as? UUID,
-                  let progress = userInfo["progress"] as? Float,
-                  let status = userInfo["status"] as? RecordingStatus else { return }
-            
-            let transcription = userInfo["transcription"] as? String
-            let isRegeneration = userInfo["isRegeneration"] as? Bool
-            
-            viewModel.handleProgressUpdate(
-                id: id,
-                transcription: transcription,
-                progress: progress,
-                status: status,
-                isRegeneration: isRegeneration
-            )
+        .onReceive(NotificationCenter.default.publisher(for: RecordingStore.recordingDidChangeNotification)) { notification in
+            guard let change = notification.object as? RecordingChange else { return }
+            viewModel.handleRecordingChange(change)
         }
         .onReceive(NotificationCenter.default.publisher(for: RecordingStore.recordingsDidUpdateNotification)) { _ in
             viewModel.loadInitialData()
@@ -506,6 +662,19 @@ struct ContentView: View {
         .fileDropHandler()
         .sheet(isPresented: $isSettingsPresented) {
             SettingsView()
+        }
+        .alert(
+            "Couldn’t regenerate recording",
+            isPresented: Binding(
+                get: { regenerationError != nil },
+                set: { isPresented in
+                    if !isPresented { regenerationError = nil }
+                }
+            )
+        ) {
+            Button("OK") { regenerationError = nil }
+        } message: {
+            Text(regenerationError?.errorDescription ?? "Regeneration failed.")
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
             isSettingsPresented = true
@@ -592,10 +761,11 @@ struct RecordingRow: View {
     let recording: Recording
     let searchQuery: String
     let onDelete: () -> Void
-    let onRegenerate: () -> Void
+    let onRegenerate: (RegenerationSettingsPolicy) -> Void
     @StateObject private var audioRecorder = AudioRecorder.shared
     @State private var showTranscription = false
     @State private var isHovered = false
+    @State private var showSemanticDiagnostics = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var isPlaying: Bool {
@@ -622,6 +792,8 @@ struct RecordingRow: View {
             return ""
         case .failed:
             return "Failed"
+        case .canceled:
+            return "Canceled"
         }
     }
     
@@ -630,6 +802,23 @@ struct RecordingRow: View {
             return ""
         }
         return recording.transcription
+    }
+
+    private var semanticDiagnostics: SemanticEditingDiagnostics? {
+        SemanticEditingHistoryPresentation.diagnostics(
+            from: recording.semanticDiagnostics
+        )
+    }
+
+    private var semanticDiagnosticsDecodeFailed: Bool {
+        recording.semanticDiagnostics != nil && semanticDiagnostics == nil
+    }
+
+    private var semanticBadgePresentation: SemanticEditingBadgePresentation? {
+        SemanticEditingHistoryPresentation.badge(
+            outcome: recording.semanticEditingOutcome,
+            diagnosticsDecodeFailed: semanticDiagnosticsDecodeFailed
+        )
     }
 
     var body: some View {
@@ -703,6 +892,17 @@ struct RecordingRow: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, isPending && !isRegenerating ? 4 : 8)
+            } else if recording.status == .canceled {
+                HStack(spacing: 6) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("Transcription canceled — audio saved")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             } else if !displayText.isEmpty {
                 ZStack(alignment: .topLeading) {
                     TranscriptionView(
@@ -783,6 +983,33 @@ struct RecordingRow: View {
                 
                 }
 
+                if let semanticBadgePresentation {
+                    Button {
+                        showSemanticDiagnostics.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: semanticBadgePresentation.isWarning
+                                ? "exclamationmark.shield"
+                                : "checkmark.shield")
+                            Text(semanticBadgePresentation.label)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show local semantic-editing comparison")
+                    .popover(isPresented: $showSemanticDiagnostics) {
+                        SemanticEditingHistoryComparison(
+                            recording: recording,
+                            diagnostics: semanticDiagnostics
+                        )
+                    }
+                }
+
                 Spacer()
 
                 HStack(spacing: 16) {
@@ -817,9 +1044,13 @@ struct RecordingRow: View {
                         .transition(.opacity)
                     }
 
-                    if (recording.status == .completed || recording.status == .failed) && isHovered {
+                    if (recording.status == .completed
+                        || recording.status == .failed
+                        || recording.status == .canceled) && isHovered {
                         Button(action: {
-                            onRegenerate()
+                            onRegenerate(
+                                recording.originalSettingsSnapshot == nil ? .current : .original
+                            )
                         }) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 18))
@@ -827,6 +1058,16 @@ struct RecordingRow: View {
                         }
                         .buttonStyle(.plain)
                         .help("Regenerate transcription")
+                        .contextMenu {
+                            Button("Regenerate with Original Settings") {
+                                onRegenerate(.original)
+                            }
+                            .disabled(recording.originalSettingsSnapshot == nil)
+
+                            Button("Regenerate with Current Settings") {
+                                onRegenerate(.current)
+                            }
+                        }
                         .transition(.opacity)
                     }
 
@@ -864,6 +1105,124 @@ struct RecordingRow: View {
             isHovered = hovering
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct SemanticEditingHistoryComparison: View {
+    let recording: Recording
+    let diagnostics: SemanticEditingDiagnostics?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Semantic editing")
+                    .font(.headline)
+                Text([
+                    recording.semanticPipelineVersion,
+                    recording.semanticEditingMode,
+                    recording.semanticEditingOutcome
+                ].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                runIdentitySection
+
+                comparisonSection("Engine source", recording.semanticRequestSnapshot
+                    ?? recording.engineTranscription)
+                comparisonSection("Mandatory baseline", recording.deterministicTranscription)
+
+                if let diagnostics {
+                    let rejectionLines = SemanticEditingHistoryPresentation
+                        .rejectionLines(diagnostics: diagnostics)
+                    operationSection(
+                        "Mandatory operations",
+                        diagnostics.appliedOperationRecords.filter {
+                            $0.disposition == "mandatory" && $0.activation != "withParent"
+                        }.map(\.operationID)
+                    )
+                    operationSection(
+                        "Model-selected operations",
+                        diagnostics.selectedSemanticOperationIDs
+                    )
+                    operationSection(
+                        "Verified ASR operations",
+                        diagnostics.selectedASROperationIDs
+                    )
+                    operationSection(
+                        "Derived operations",
+                        diagnostics.appliedOperationRecords.filter {
+                            $0.activation == "withParent"
+                        }.map(\.operationID)
+                    )
+                    operationSection(
+                        "Rejected proposals",
+                        rejectionLines
+                    )
+                    Text("Applied \(diagnostics.appliedCount) · Rejected \(rejectionLines.count) · Retried \(diagnostics.retryCount) · \(diagnostics.elapsedMilliseconds) ms")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                comparisonSection("Final", recording.transcription)
+            }
+            .padding(16)
+        }
+        .frame(width: 520, height: 440)
+    }
+
+    @ViewBuilder
+    private var runIdentitySection: some View {
+        let appIdentity = [
+            recording.runAppIdentifier,
+            recording.runAppVersion.map { "version \($0)" },
+            recording.runAppBuild.map { "build \($0)" }
+        ].compactMap { $0 }.joined(separator: " · ")
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Run identity")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.secondary)
+            if !appIdentity.isEmpty {
+                Text("App: \(appIdentity)")
+            }
+            if let os = recording.runOperatingSystemVersion, !os.isEmpty {
+                Text("OS: \(os)")
+            }
+            if let engine = recording.semanticEngineIdentifier, !engine.isEmpty {
+                Text("Editor: \(engine)")
+            }
+            if let model = recording.semanticModelIdentifier, !model.isEmpty {
+                Text("Model build: \(model)")
+            } else if recording.semanticEngineIdentifier == "Apple Foundation Models" {
+                Text("Model build: unavailable")
+            }
+        }
+        .font(.caption2)
+        .foregroundColor(.secondary)
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func comparisonSection(_ title: String, _ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Text(text)
+                    .font(.callout)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func operationSection(_ title: String, _ operationIDs: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.secondary)
+            Text(operationIDs.isEmpty ? "None" : operationIDs.joined(separator: "\n"))
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+        }
     }
 }
 

@@ -35,13 +35,14 @@ struct TranscriptChunkPlan: Sendable, Equatable {
 struct TranscriptChunker: Sendable {
     let maximumChunks: Int
 
-    init(maximumChunks: Int = 3) {
+    init(maximumChunks: Int = 8) {
         self.maximumChunks = maximumChunks
     }
 
     func plan(
         for text: String,
-        maximumEstimatedTokens: Int
+        maximumEstimatedTokens: Int,
+        atomicRanges: [NSRange] = []
     ) throws -> TranscriptChunkPlan {
         guard maximumEstimatedTokens > 0 else {
             throw SemanticEditingError.tooLong
@@ -58,6 +59,7 @@ struct TranscriptChunker: Sendable {
 
         var cursor = leadingEnd
         var result: [TranscriptChunk] = []
+        let protectedRanges = protectedBoundaryRanges(in: text) + atomicRanges
 
         while cursor < text.endIndex {
             let remaining = String(text[cursor...])
@@ -73,7 +75,6 @@ struct TranscriptChunker: Sendable {
                 break
             }
 
-            let protectedRanges = protectedBoundaryRanges(in: text)
             let candidates = boundaryCandidates(in: text, after: cursor)
                 .filter { candidate in
                     candidate.contentEnd > cursor

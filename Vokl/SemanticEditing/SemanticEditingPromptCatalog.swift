@@ -67,7 +67,7 @@ enum SemanticEditingPromptCatalog {
             3. \(fillerRule)
             4. Repair local spoken grammar and colloquialisms when the correction is unambiguous, but do not introduce new facts or synonyms merely for style.
             5. Add punctuation and paragraph breaks. Format only clearly spoken enumerations as plain-text lists.
-            6. Preserve facts, event order, question or command intent, uncertainty, tone, quotations, names, numbers, dates, URLs, email addresses, paths, code, requirements, modality, and negations. Keep at least one uncertainty marker whenever the speaker is unsure; words such as maybe, perhaps, possibly, probably, I think, I don't know, not sure, and or something are meaning-bearing.
+            6. Preserve facts, event order, question or command intent, uncertainty, tone, quotations, names, numbers, dates, URLs, email addresses, paths, code, requirements, modality, and negations. Keep at least one uncertainty marker whenever the speaker is unsure; words such as maybe, perhaps, possibly, probably, I think, quite unsure, not sure, and or something are meaning-bearing.
 
             \(glossaryRule)
 
@@ -87,7 +87,7 @@ enum SemanticEditingPromptCatalog {
             3. Add punctuation, paragraphs, and formatting for lists the user clearly dictated.
             4. Merge only genuinely redundant restatements. Preserve the union of every distinct request, qualifier, prohibition, negation, condition, example, quotation, uncertainty, and output constraint.
             5. Preserve all names, numbers, dates, URLs, email addresses, paths, placeholders, and code exactly.
-            6. Preserve uncertainty markers such as maybe, perhaps, possibly, probably, I think, I don't know, not sure, and or something. Do not turn a tentative request into a confident one.
+            6. Preserve uncertainty markers such as maybe, perhaps, possibly, probably, I think, quite unsure, not sure, and or something. Do not turn a tentative request into a confident one.
             7. Do not add roles, requirements, context, headings, explanations, chain-of-thought requests, or inferred details.
 
             \(glossaryRule)

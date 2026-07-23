@@ -1,0 +1,399 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opensuperwhisper.local/schemas/semantic-fixtures-v1.json",
+  "title": "OpenSuperWhisper semantic-editing fixture corpus",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schemaVersion", "corpusID", "privacy", "fixtures"],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "corpusID": { "type": "string", "minLength": 1 },
+    "privacy": {
+      "enum": ["synthetic", "private", "anonymized"],
+      "description": "Anonymized corpora may contain independently fictional structural equivalents, but never copied private transcript text."
+    },
+    "sanitization": { "$ref": "#/$defs/sanitization" },
+    "fixtures": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/fixture" }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "corpusID": { "const": "sanitized-real-v1" } },
+        "required": ["corpusID"]
+      },
+      "then": {
+        "required": ["sanitization"],
+        "properties": { "privacy": { "const": "anonymized" } }
+      }
+    }
+  ],
+  "$defs": {
+    "sanitization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy", "rawTextIncluded", "distinctivePrivateTrigramsPermitted"],
+      "properties": {
+        "policy": { "const": "independent-fictional-structural-equivalence-v1" },
+        "rawTextIncluded": { "const": false },
+        "distinctivePrivateTrigramsPermitted": { "const": false }
+      }
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "length"],
+      "properties": {
+        "location": { "type": "integer", "minimum": 0 },
+        "length": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "span": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["range", "source", "sourceHash"],
+      "properties": {
+        "range": { "$ref": "#/$defs/range" },
+        "source": { "type": "string" },
+        "sourceHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "kind": { "type": "string", "minLength": 1 },
+        "expectedLiteral": { "type": "string" }
+      }
+    },
+    "spanWithKind": {
+      "allOf": [
+        { "$ref": "#/$defs/span" },
+        { "required": ["kind"] }
+      ]
+    },
+    "asrAnnotation": {
+      "allOf": [
+        { "$ref": "#/$defs/span" },
+        {
+          "type": "object",
+          "properties": {
+            "classification": { "type": "string" },
+            "replacement": { "type": "string" },
+            "suggestedReplacement": { "type": "string" },
+            "proposedReplacement": { "type": "string" },
+            "autoApplyEligible": { "type": "boolean" },
+            "autoApply": { "type": "boolean" }
+          }
+        },
+        {
+          "if": {
+            "required": ["classification"],
+            "properties": {
+              "classification": {
+                "enum": [
+                  "confirmedError", "confirmed-error",
+                  "contextualRepair", "contextual-repair",
+                  "glossaryRepair", "glossary-repair",
+                  "engineEvidenceRepair", "engine-evidence-repair"
+                  , "preserveUncertain", "preserve-uncertain",
+                  "preserveAsUncertain", "preserve-as-uncertain"
+                ]
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["expectedLiteral"] },
+              { "required": ["suggestedReplacement"] },
+              { "required": ["proposedReplacement"] },
+              { "required": ["replacement"] }
+            ]
+          }
+        }
+      ]
+    },
+    "operation": {
+      "allOf": [
+        { "$ref": "#/$defs/span" },
+        {
+          "type": "object",
+          "required": [
+            "operationID", "replacement", "disposition",
+            "canonicalizerVersion", "bundleID", "parentOperationID", "activation",
+            "glossaryHash"
+          ],
+          "anyOf": [
+            { "required": ["operationKind"] },
+            { "required": ["kind"] }
+          ],
+          "properties": {
+            "operationID": { "type": "string", "minLength": 1 },
+            "operationKind": { "type": "string", "minLength": 1 },
+            "replacement": { "type": "string" },
+            "disposition": { "enum": ["required", "optional", "allowed", "forbidden"] },
+            "canonicalizerVersion": { "const": "4.1.0" },
+            "bundleID": {
+              "type": ["string", "null"],
+              "pattern": "^bundle-[0-9a-f]{24}$"
+            },
+            "parentOperationID": {
+              "type": ["string", "null"],
+              "pattern": "^op-[0-9a-f]{24}$"
+            },
+            "activation": {
+              "enum": [
+                "independent",
+                "withParent",
+                "withParentAfterSelectedSentencePrefix"
+              ]
+            },
+            "glossaryHash": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "preservationConstraint": {
+      "allOf": [
+        { "$ref": "#/$defs/span" },
+        {
+          "type": "object",
+          "required": ["constraintID", "constraintKind", "expectedLiteral"],
+          "properties": {
+            "constraintID": { "type": "string", "minLength": 1 },
+            "constraintKind": { "type": "string", "minLength": 1 },
+            "expectedLiteral": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "overlapQuarantineReason": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "operationID", "targetField", "targetID"],
+      "properties": {
+        "code": {
+          "enum": [
+            "operation_intersects_protected_span",
+            "operation_intersects_preservation_constraint"
+          ]
+        },
+        "operationID": { "type": "string", "pattern": "^op-[0-9a-f]{24}$" },
+        "targetField": {
+          "enum": ["protectedSpans", "preservationConstraints"]
+        },
+        "targetID": { "type": "string", "pattern": "^span-[0-9a-f]{24}$" }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["sourceText", "mode", "locale", "removeFillerWords", "glossaryTerms", "purpose"],
+      "properties": {
+        "sourceText": { "type": "string" },
+        "mode": { "enum": ["general", "prompt", "creativeProse"] },
+        "locale": { "type": ["string", "null"] },
+        "removeFillerWords": { "type": ["boolean", "null"] },
+        "glossaryTerms": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "purpose": { "type": ["string", "null"] }
+      }
+    },
+    "stageOutputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mandatoryBaseline", "semanticSelected", "asrCorrected", "formattedFinal"],
+      "properties": {
+        "mandatoryBaseline": { "type": "string" },
+        "semanticSelected": { "type": "string" },
+        "asrCorrected": { "type": "string" },
+        "formattedFinal": { "type": "string" }
+      }
+    },
+    "allowedFinalVariants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["punctuation", "paragraphing"],
+      "properties": {
+        "punctuation": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "paragraphing": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "fallbackExpectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["behavior", "expectedText"],
+      "properties": {
+        "behavior": {
+          "enum": ["mandatoryBaseline", "successfulChunksPlusMandatoryBaselineForFailedChunks"]
+        },
+        "expectedText": { "type": "string" }
+      }
+    },
+    "fallbackExpectations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unavailable", "timeout", "invalidGeneration", "oversizedInput", "partialGeneration"],
+      "properties": {
+        "unavailable": { "$ref": "#/$defs/fallbackExpectation" },
+        "timeout": { "$ref": "#/$defs/fallbackExpectation" },
+        "invalidGeneration": { "$ref": "#/$defs/fallbackExpectation" },
+        "oversizedInput": { "$ref": "#/$defs/fallbackExpectation" },
+        "partialGeneration": { "$ref": "#/$defs/fallbackExpectation" }
+      }
+    },
+    "expected": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["canonicalText", "operations", "protectedSpans", "semanticUnits", "asrAnnotations"],
+      "properties": {
+        "canonicalText": { "type": "string" },
+        "stages": { "$ref": "#/$defs/stageOutputs" },
+        "allowedFinalVariants": { "$ref": "#/$defs/allowedFinalVariants" },
+        "fallbackExpectations": { "$ref": "#/$defs/fallbackExpectations" },
+        "operations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/operation" }
+        },
+        "preservationConstraints": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/preservationConstraint" }
+        },
+        "selectedOptionalOperationIDs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "selectedASROperationIDs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "protectedSpans": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/spanWithKind" }
+        },
+        "semanticUnits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/spanWithKind" }
+        },
+        "asrAnnotations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/asrAnnotation" }
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["status", "reviewers", "goldHash"],
+      "properties": {
+        "status": { "enum": ["draft", "reviewed", "approved", "quarantined", "rejected"] },
+        "reviewers": { "type": "array", "items": { "type": "string" } },
+        "goldHash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "quarantineReasons": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overlapQuarantineReason" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "fixture": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["fixtureID", "sourceHash", "categories", "provenance", "request", "expected", "approval"],
+      "properties": {
+        "fixtureID": { "type": "string", "minLength": 1 },
+        "sourceHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "categories": { "type": "array", "items": { "type": "string" } },
+        "provenance": { "type": "object" },
+        "request": { "$ref": "#/$defs/request" },
+        "expected": { "oneOf": [{ "$ref": "#/$defs/expected" }, { "type": "null" }] },
+        "approval": { "$ref": "#/$defs/approval" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "approval": {
+                "properties": { "status": { "const": "approved" } },
+                "required": ["status"]
+              }
+            },
+            "required": ["approval"]
+          },
+          "then": {
+            "properties": {
+              "approval": {
+                "not": { "required": ["quarantineReasons"] }
+              },
+              "expected": {
+                "allOf": [
+                  { "$ref": "#/$defs/expected" },
+                  {
+                    "required": [
+                      "stages", "allowedFinalVariants", "fallbackExpectations",
+                      "preservationConstraints", "selectedOptionalOperationIDs",
+                      "selectedASROperationIDs"
+                    ],
+                    "properties": {
+                      "operations": {
+                        "items": {
+                          "required": ["operationKind"],
+                          "properties": {
+                            "operationID": { "pattern": "^op-[0-9a-f]{24}$" },
+                            "operationKind": {
+                              "enum": [
+                                "hesitationDeletion", "repetitionDeletion",
+                                "explicitCorrection", "discourseMarkerDeletion",
+                                "abandonedStart", "boundedNormalization",
+                                "glossaryCorrection", "contextualASRCorrection",
+                                "safeCapitalization"
+                              ]
+                            },
+                            "disposition": { "enum": ["required", "optional"] }
+                          },
+                          "not": { "required": ["kind"] }
+                        }
+                      },
+                      "asrAnnotations": {
+                        "items": {
+                          "required": ["classification"],
+                          "properties": {
+                            "classification": {
+                              "enum": [
+                                "confirmedError", "contextualRepair", "glossaryRepair",
+                                "engineEvidenceRepair", "preserveUncertain"
+                              ]
+                            }
+                          },
+                          "not": {
+                            "anyOf": [
+                              { "required": ["suggestedReplacement"] },
+                              { "required": ["proposedReplacement"] },
+                              { "required": ["kind"] },
+                              { "required": ["autoApply"] }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

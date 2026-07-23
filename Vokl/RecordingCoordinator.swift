@@ -34,6 +34,55 @@ struct RecordingTerminalEvent: Equatable {
     let kind: Kind
 }
 
+enum RecordingCancellationResolution: Equatable {
+    case committed
+    case absentAfterProducerFinished
+    case alreadyTerminal(RecordingStatus)
+
+    var permitsCanceledTerminal: Bool {
+        switch self {
+        case .committed, .absentAfterProducerFinished:
+            return true
+        case .alreadyTerminal(let status):
+            return status == .canceled
+        }
+    }
+}
+
+/// Orders cancellation persistence against the task that can create/update the
+/// row. Absence is proof only after that producer has fully stopped.
+enum RecordingCancellationGate {
+    static func resolve(
+        persist: () async throws -> DurableRecordingCancellationResult,
+        waitForProducer: () async -> Void
+    ) async throws -> RecordingCancellationResolution {
+        let initial: DurableRecordingCancellationResult
+        do {
+            initial = try await persist()
+        } catch {
+            await waitForProducer()
+            throw error
+        }
+
+        await waitForProducer()
+        switch initial {
+        case .committed:
+            return .committed
+        case .alreadyTerminal(let status):
+            return .alreadyTerminal(status)
+        case .absent:
+            switch try await persist() {
+            case .committed:
+                return .committed
+            case .absent:
+                return .absentAfterProducerFinished
+            case .alreadyTerminal(let status):
+                return .alreadyTerminal(status)
+            }
+        }
+    }
+}
+
 @MainActor
 final class RecordingCoordinator: ObservableObject {
     static let shared = RecordingCoordinator()
@@ -50,6 +99,7 @@ final class RecordingCoordinator: ObservableObject {
         let origin: RecordingOrigin
         let startedAt: Date
         let settings: Settings
+        let deliveryContext: TranscriptDeliveryContext
     }
 
     private let recorder: AudioRecorder
@@ -64,6 +114,7 @@ final class RecordingCoordinator: ObservableObject {
     private var whisperLiveTranscriber: WhisperLiveTranscriber?
     private var liveSetupTask: Task<Void, Never>?
     private var liveStopTask: Task<Void, Never>?
+    private var sessionDrainWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var blinkTimer: Timer?
     private var durationTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
@@ -79,6 +130,16 @@ final class RecordingCoordinator: ObservableObject {
 
     var isTranscriptionBusy: Bool {
         transcriptionService.isTranscribing || transcriptionQueue.isProcessing
+    }
+
+    /// Regeneration reuses the recording ID, so it must not begin until the
+    /// dictation producer that owns that ID has fully stopped and performed
+    /// its last durable transition.
+    func waitForSessionDrain(_ recordingID: UUID) async {
+        guard activeSession?.id == recordingID else { return }
+        await withCheckedContinuation { continuation in
+            sessionDrainWaiters[recordingID, default: []].append(continuation)
+        }
     }
 
     private init() {
@@ -150,7 +211,8 @@ final class RecordingCoordinator: ObservableObject {
             id: UUID(),
             origin: origin,
             startedAt: Date(),
-            settings: settings
+            settings: settings,
+            deliveryContext: deliveryService.captureContext()
         )
         activeSession = session
         activeSemanticEditingMode = settings.semanticEditingEnabled
@@ -158,7 +220,7 @@ final class RecordingCoordinator: ObservableObject {
             : nil
         recordingDuration = 0
         partialTranscript = ""
-        transcriptionService.prepareForRecording()
+        transcriptionService.prepareForRecording(settings: settings)
         startLivePreview(for: session)
 
         if MicrophoneService.shared.isActiveMicrophoneRequiresConnection() {
@@ -208,7 +270,8 @@ final class RecordingCoordinator: ObservableObject {
 
     func cancel() {
         guard let session = activeSession else { return }
-        processingTask?.cancel()
+        let taskBeingCancelled = processingTask
+        taskBeingCancelled?.cancel()
         state = .decoding
         stopBlinking()
         stopDurationTimer()
@@ -227,7 +290,28 @@ final class RecordingCoordinator: ObservableObject {
             if !wasTranscribing {
                 self.transcriptionService.cancelRecordingPreparation()
             }
-            self.finishSession(session, kind: .cancelled)
+            do {
+                let resolution = try await RecordingCancellationGate.resolve(
+                    persist: {
+                        try await self.recordingStore.cancelRecordingDurably(session.id)
+                    },
+                    waitForProducer: {
+                        await taskBeingCancelled?.value
+                    }
+                )
+                guard self.activeSession?.id == session.id else { return }
+                if resolution.permitsCanceledTerminal {
+                    self.finishSession(session, kind: .cancelled)
+                } else if case .alreadyTerminal(let status) = resolution {
+                    self.finishSessionForExistingTerminalStatus(session, status: status)
+                }
+            } catch {
+                guard self.activeSession?.id == session.id else { return }
+                self.finishSession(
+                    session,
+                    kind: .failed("Could not save cancellation: \(error.localizedDescription)")
+                )
+            }
         }
     }
 
@@ -241,7 +325,11 @@ final class RecordingCoordinator: ObservableObject {
             duration: duration,
             status: .transcribing,
             progress: 0,
-            sourceFileURL: Recording.recordingsDirectory.appendingPathComponent(fileName).path
+            sourceFileURL: Recording.recordingsDirectory.appendingPathComponent(fileName).path,
+            transcriptionPurpose: TranscriptionPurpose.dictation.persistedValue,
+            settingsSnapshot: try? JSONEncoder().encode(
+                TranscriptionSettingsSnapshot(settings: session.settings)
+            )
         )
 
         do {
@@ -258,15 +346,21 @@ final class RecordingCoordinator: ObservableObject {
 
             switch outcome {
             case .transcript(let transcript):
-                await recordingStore.updateRecordingProgressOnlySync(
+                guard await recordingStore.updateRecordingProgressOnlySync(
                     session.id,
                     transcription: transcript.finalText,
                     progress: 1,
                     status: .completed,
                     processedTranscription: transcript
-                )
+                ) != nil else {
+                    finishSession(session, kind: .cancelled)
+                    return
+                }
                 if session.origin == .shortcut {
-                    deliveryService.deliver(transcript.finalText)
+                    deliveryService.deliver(
+                        transcript.finalText,
+                        context: session.deliveryContext
+                    )
                 }
                 let editingResult: RecordingTerminalEvent.EditingResult
                 switch transcript.semanticEditingOutcome {
@@ -282,7 +376,16 @@ final class RecordingCoordinator: ObservableObject {
                     } else {
                         editingResult = .partiallyRestored(summary.revertedChangeCount)
                     }
-                case .disabled, .edited, .unchanged:
+                case .degraded(let reason):
+                    switch reason {
+                    case .residualWork:
+                        editingResult = .skipped("some requested cleanup remains")
+                    case .partialChunkFailure:
+                        editingResult = .skipped("some editing chunks used the safe fallback")
+                    case .baselineOnly:
+                        editingResult = .skipped("baseline cleanup applied")
+                    }
+                case .disabled, .edited, .unchangedClean, .unchanged:
                     editingResult = .none
                 }
                 finishSession(
@@ -291,17 +394,24 @@ final class RecordingCoordinator: ObservableObject {
                 )
 
             case .noSpeech:
-                await recordingStore.updateRecordingProgressOnlySync(
+                guard await recordingStore.updateRecordingProgressOnlySync(
                     session.id,
                     transcription: "",
                     progress: 1,
                     status: .completed
-                )
+                ) != nil else {
+                    finishSession(session, kind: .cancelled)
+                    return
+                }
                 finishSession(session, kind: .noSpeech)
             }
         } catch is CancellationError {
-            finishSession(session, kind: .cancelled)
+            await finishCancellationAfterProducerStopped(session)
         } catch {
+            if Task.isCancelled {
+                await finishCancellationAfterProducerStopped(session)
+                return
+            }
             if FileManager.default.fileExists(atPath: recording.url.path) {
                 await recordingStore.updateRecordingProgressOnlySync(
                     session.id,
@@ -313,6 +423,40 @@ final class RecordingCoordinator: ObservableObject {
                 try? FileManager.default.removeItem(at: temporaryURL)
             }
             finishSession(session, kind: .failed(error.localizedDescription))
+        }
+    }
+
+    private func finishCancellationAfterProducerStopped(_ session: Session) async {
+        do {
+            switch try await recordingStore.cancelRecordingDurably(session.id) {
+            case .committed, .absent:
+                // This method is called from the producer's terminal catch, so
+                // no future row creation is possible after an absent result.
+                finishSession(session, kind: .cancelled)
+            case .alreadyTerminal(let status):
+                finishSessionForExistingTerminalStatus(session, status: status)
+            }
+        } catch {
+            finishSession(
+                session,
+                kind: .failed("Could not save cancellation: \(error.localizedDescription)")
+            )
+        }
+    }
+
+    private func finishSessionForExistingTerminalStatus(
+        _ session: Session,
+        status: RecordingStatus
+    ) {
+        switch status {
+        case .completed:
+            finishSession(session, kind: .completed(editingResult: .none))
+        case .failed:
+            finishSession(session, kind: .failed("Transcription already failed"))
+        case .canceled:
+            finishSession(session, kind: .cancelled)
+        case .pending, .converting, .transcribing:
+            finishSession(session, kind: .failed("Cancellation transition was rejected"))
         }
     }
 
@@ -328,6 +472,8 @@ final class RecordingCoordinator: ObservableObject {
         liveStopTask = nil
         state = .idle
         terminalEvent = RecordingTerminalEvent(id: session.id, kind: kind)
+        let waiters = sessionDrainWaiters.removeValue(forKey: session.id) ?? []
+        waiters.forEach { $0.resume() }
     }
 
     private func startLivePreview(for session: Session) {

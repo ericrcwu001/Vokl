@@ -1,0 +1,46 @@
+{
+  "manifestVersion": "1.0.0",
+  "privacyPolicy": {
+    "containsTranscriptText": false,
+    "rawCorpusEnvironmentVariable": "VOKL_PRIVATE_FIXTURES_PATH",
+    "defaultRawCorpusDirectory": ".vokl-private-fixtures",
+    "recordingIdentifiers": "domain-separated SHA-256 only"
+  },
+  "cohorts": [
+    {
+      "corpusID": "real-private-v1",
+      "description": "Frozen first 13 stored semantic-editing attempts; transcript bodies are never committed.",
+      "selection": {
+        "firstTimestamp": "2026-07-21 04:11:09.191",
+        "lastTimestampInclusive": "2026-07-21 22:48:36.105",
+        "ordering": "timestamp ascending"
+      },
+      "expectedCount": 13,
+      "records": [
+        { "fixtureID": "real-private-v1-001", "recordingKey": "b68d80597856cd9b065bcc6fdf290a2b834d3180275cdfc02a0e49dc8476c4b1", "timestamp": "2026-07-21 04:11:09.191", "mode": "prompt", "promptVersion": "prompt-v3", "observedOutcome": "partiallyRestored" },
+        { "fixtureID": "real-private-v1-002", "recordingKey": "d8c9d0599682eb4f36f0659d11a49a41d06a29da9cc4eab4c7acff34cc513a97", "timestamp": "2026-07-21 04:16:46.806", "mode": "prompt", "promptVersion": "prompt-v3", "observedOutcome": "fullyRestored" },
+        { "fixtureID": "real-private-v1-003", "recordingKey": "4d49a5736626cefbe3779fbbfa150358bdba31fa78fda75c91a389488bcb23e1", "timestamp": "2026-07-21 05:37:53.762", "mode": "general", "promptVersion": "general-v3", "observedOutcome": "fallback.validationFailed.unsafeSubstitution" },
+        { "fixtureID": "real-private-v1-004", "recordingKey": "f7b9dc293ffe59433f1ef3baa927427ba1c43971b6df53d267c0905fbc83536e", "timestamp": "2026-07-21 05:42:31.078", "mode": "creativeProse", "promptVersion": "creative-prose-v1", "observedOutcome": "fallback.validationFailed.excessiveExpansion" },
+        { "fixtureID": "real-private-v1-005", "recordingKey": "617786a05a131d913888b751d5e5a71fa279f9ae9002868640c6df4dd1e0c891", "timestamp": "2026-07-21 05:42:46.174", "mode": "creativeProse", "promptVersion": "creative-prose-v1", "observedOutcome": "fullyRestored" },
+        { "fixtureID": "real-private-v1-006", "recordingKey": "00048f621e606930a13f45dbbb9eec88e2b56d14fe77242586ab637ffdc095ac", "timestamp": "2026-07-21 06:20:38.609", "mode": "general", "promptVersion": "general-v3", "observedOutcome": "fullyRestored" },
+        { "fixtureID": "real-private-v1-007", "recordingKey": "962c9c9a6cb7140a57f28d6da1930c20359bdf66012d89f09ab04fb6a92b8f25", "timestamp": "2026-07-21 06:57:28.025", "mode": "general", "promptVersion": "general-v3", "observedOutcome": "fallback.validationFailed.unsafeSubstitution" },
+        { "fixtureID": "real-private-v1-008", "recordingKey": "9d3caa854b575b0e302fe8a13bc3d4778302a5c3ae640f7710937f608e45a192", "timestamp": "2026-07-21 15:35:10.727", "mode": "general", "promptVersion": "general-v4", "observedOutcome": "partiallyRestored" },
+        { "fixtureID": "real-private-v1-009", "recordingKey": "0ac428109994aa2c6224ba2117c031b4da737c689e3598676c89bf5db7894a5b", "timestamp": "2026-07-21 15:57:30.958", "mode": "general", "promptVersion": "general-v4", "observedOutcome": "fullyRestored" },
+        { "fixtureID": "real-private-v1-010", "recordingKey": "1097817b28997e60ef7e10dc68d8bdd30b25d6ac5deaa250933b6a1d6fec7963", "timestamp": "2026-07-21 15:57:44.657", "mode": "general", "promptVersion": "general-v4", "observedOutcome": "partiallyRestored" },
+        { "fixtureID": "real-private-v1-011", "recordingKey": "510613df7d052ddd008b671009c357ba7a1d1e87c3494a6599025c4dfcfe487c", "timestamp": "2026-07-21 22:30:59.177", "mode": "prompt", "promptVersion": "prompt-v4", "observedOutcome": "unchanged" },
+        { "fixtureID": "real-private-v1-012", "recordingKey": "b063fce211b35175f3274a212134e54eb43e54234d8262706d9ccb1f529c1962", "timestamp": "2026-07-21 22:31:08.927", "mode": "prompt", "promptVersion": "prompt-v4", "observedOutcome": "unchanged" },
+        { "fixtureID": "real-private-v1-013", "recordingKey": "507eb170c877824d48cb7e94abc45d2bac92bb3fdb7f3364bd8e449cf345034e", "timestamp": "2026-07-21 22:48:36.105", "mode": "prompt", "promptVersion": "prompt-v4", "observedOutcome": "partiallyRestored" }
+      ]
+    }
+  ],
+  "quarantine": [
+    {
+      "reason": "Recorded after the user-identified 13-attempt seed was frozen",
+      "expectedCount": 2,
+      "records": [
+        { "fixtureID": "real-private-post-seed-001", "recordingKey": "7bb3da55d28cea43fa370975bfb43ea4f2d63edaaaf33e3949ce25f314a413aa", "timestamp": "2026-07-21 23:11:22.703", "mode": "general", "promptVersion": "general-v4", "observedOutcome": "unchanged" },
+        { "fixtureID": "real-private-post-seed-002", "recordingKey": "6c2cb90a2370b9b17dad847e5859c123f1ef0c288043e6e46168142ac7b83f1b", "timestamp": "2026-07-21 23:12:24.781", "mode": "general", "promptVersion": "general-v4", "observedOutcome": "unchanged" }
+      ]
+    }
+  ]
+}

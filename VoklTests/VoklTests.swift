@@ -10,6 +10,7 @@ import Carbon
 import ApplicationServices
 import AVFoundation
 import CoreAudio
+import GRDB
 @testable import Vokl
 
 final class VoklTests: XCTestCase {
@@ -1306,6 +1307,403 @@ final class AddSpaceAfterSentenceTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "addSpaceAfterSentence")
         let result = IndicatorViewModel.applyPostProcessing("Test.")
         XCTAssertEqual(result, "Test. ")
+    }
+}
+
+@MainActor
+final class TranscriptDeliverySafetyTests: XCTestCase {
+    func testChangedTargetCopiesAndNotifiesInsteadOfPasting() {
+        let launchDate = Date(timeIntervalSince1970: 100)
+        var frontmostTarget: TranscriptDeliveryTargetIdentity? = .init(
+            processIdentifier: 200,
+            bundleIdentifier: "com.example.other",
+            launchDate: launchDate
+        )
+        var copiedText: String?
+        var pastedText: String?
+        var notificationCount = 0
+        let service = TranscriptDeliveryService(
+            frontmostTargetIdentity: { frontmostTarget },
+            copyToClipboard: { copiedText = $0 },
+            pasteAndKeepInClipboard: { pastedText = $0 },
+            pasteAndRestoreClipboard: { pastedText = $0 },
+            notifyTargetChanged: { notificationCount += 1 }
+        )
+        let context = TranscriptDeliveryContext(
+            preferences: TranscriptDeliveryPreferences(
+                autoCopyToClipboard: false,
+                autoPasteTranscription: true,
+                addSpaceAfterSentence: true
+            ),
+            target: TranscriptDeliveryTargetIdentity(
+                processIdentifier: 100,
+                bundleIdentifier: "com.example.editor",
+                launchDate: launchDate
+            )
+        )
+
+        let result = service.deliver("Hello.", context: context)
+
+        XCTAssertEqual(result, .copiedBecauseTargetChanged)
+        XCTAssertEqual(copiedText, "Hello. ")
+        XCTAssertNil(pastedText)
+        XCTAssertEqual(notificationCount, 1)
+        frontmostTarget = nil
+    }
+
+    func testOriginalTargetUsesSnapshottedPastePolicy() {
+        let target = TranscriptDeliveryTargetIdentity(
+            processIdentifier: 100,
+            bundleIdentifier: "com.example.editor",
+            launchDate: Date(timeIntervalSince1970: 100)
+        )
+        var keptText: String?
+        var restoredText: String?
+        let service = TranscriptDeliveryService(
+            frontmostTargetIdentity: { target },
+            copyToClipboard: { _ in XCTFail("Should not use copy fallback") },
+            pasteAndKeepInClipboard: { keptText = $0 },
+            pasteAndRestoreClipboard: { restoredText = $0 },
+            notifyTargetChanged: { XCTFail("Target did not change") }
+        )
+        let context = TranscriptDeliveryContext(
+            preferences: TranscriptDeliveryPreferences(
+                autoCopyToClipboard: false,
+                autoPasteTranscription: true,
+                addSpaceAfterSentence: false
+            ),
+            target: target
+        )
+
+        XCTAssertEqual(service.deliver("Hello.", context: context), .pasted)
+        XCTAssertNil(keptText)
+        XCTAssertEqual(restoredText, "Hello.")
+    }
+
+    func testMissingOriginalTargetIsNeverTreatedAsSafeToPaste() {
+        var copiedText: String?
+        let service = TranscriptDeliveryService(
+            frontmostTargetIdentity: { nil },
+            copyToClipboard: { copiedText = $0 },
+            pasteAndKeepInClipboard: { _ in XCTFail("Should not paste") },
+            pasteAndRestoreClipboard: { _ in XCTFail("Should not paste") },
+            notifyTargetChanged: {}
+        )
+        let context = TranscriptDeliveryContext(
+            preferences: TranscriptDeliveryPreferences(
+                autoCopyToClipboard: true,
+                autoPasteTranscription: true,
+                addSpaceAfterSentence: false
+            ),
+            targetProcessIdentifier: nil
+        )
+
+        XCTAssertEqual(
+            service.deliver("Safe fallback", context: context),
+            .copiedBecauseTargetChanged
+        )
+        XCTAssertEqual(copiedText, "Safe fallback")
+    }
+
+    func testReusedPIDAfterRelaunchCopiesInsteadOfPasting() {
+        let captured = TranscriptDeliveryTargetIdentity(
+            processIdentifier: 100,
+            bundleIdentifier: "com.example.editor",
+            launchDate: Date(timeIntervalSince1970: 100)
+        )
+        let relaunched = TranscriptDeliveryTargetIdentity(
+            processIdentifier: 100,
+            bundleIdentifier: "com.example.editor",
+            launchDate: Date(timeIntervalSince1970: 200)
+        )
+        var copiedText: String?
+        let service = TranscriptDeliveryService(
+            frontmostTargetIdentity: { relaunched },
+            copyToClipboard: { copiedText = $0 },
+            pasteAndKeepInClipboard: { _ in XCTFail("Should not paste to reused PID") },
+            pasteAndRestoreClipboard: { _ in XCTFail("Should not paste to reused PID") },
+            notifyTargetChanged: {}
+        )
+        let context = TranscriptDeliveryContext(
+            preferences: TranscriptDeliveryPreferences(
+                autoCopyToClipboard: false,
+                autoPasteTranscription: true,
+                addSpaceAfterSentence: false
+            ),
+            target: captured
+        )
+
+        XCTAssertEqual(
+            service.deliver("Safe fallback", context: context),
+            .copiedBecauseTargetChanged
+        )
+        XCTAssertEqual(copiedText, "Safe fallback")
+    }
+}
+
+final class RecordingLifecycleMetadataTests: XCTestCase {
+    private enum StubCancellationPersistenceError: Error {
+        case unavailable
+    }
+
+    func testSettingsSnapshotRestoresProcessingAndEngineIdentity() {
+        var original = Settings()
+        original.selectedLanguage = "fr"
+        original.translateToEnglish = true
+        original.showTimestamps = true
+        original.temperature = 0.35
+        original.useBeamSearch = true
+        original.beamSize = 7
+        original.removeFillerWords = false
+        original.semanticEditingEnabled = true
+        original.semanticEditingMode = .prompt
+        original.semanticEditingGlossary = ["FinePhrase", "MinHash"]
+        original.semanticEditingPipelineVersion = .v5
+        original.selectedEngine = "whisper"
+        original.fluidAudioModelVersion = "v2"
+        original.whisperModelPath = "/models/original-whisper.bin"
+
+        var current = Settings()
+        current.selectedEngine = "fluidaudio"
+        current.fluidAudioModelVersion = "v3"
+        let restored = TranscriptionSettingsSnapshot(settings: original)
+            .restoringSettings(current: current)
+
+        XCTAssertEqual(restored.selectedLanguage, "fr")
+        XCTAssertTrue(restored.translateToEnglish)
+        XCTAssertTrue(restored.showTimestamps)
+        XCTAssertEqual(restored.temperature, 0.35)
+        XCTAssertTrue(restored.useBeamSearch)
+        XCTAssertEqual(restored.beamSize, 7)
+        XCTAssertFalse(restored.removeFillerWords)
+        XCTAssertTrue(restored.semanticEditingEnabled)
+        XCTAssertEqual(restored.semanticEditingMode, .prompt)
+        XCTAssertEqual(restored.semanticEditingGlossary, ["FinePhrase", "MinHash"])
+        XCTAssertEqual(restored.semanticEditingPipelineVersion, .v5)
+        XCTAssertEqual(restored.selectedEngine, "whisper")
+        XCTAssertEqual(restored.fluidAudioModelVersion, "v2")
+        XCTAssertEqual(restored.whisperModelPath, "/models/original-whisper.bin")
+    }
+
+    func testSettingsSnapshotRoundTripsThroughPersistedData() throws {
+        let snapshot = TranscriptionSettingsSnapshot(settings: Settings())
+        let data = try JSONEncoder().encode(snapshot)
+        XCTAssertEqual(
+            try JSONDecoder().decode(TranscriptionSettingsSnapshot.self, from: data),
+            snapshot
+        )
+    }
+
+    func testLegacySettingsSnapshotWithoutPipelineVersionRestoresV5Default() throws {
+        let encoded = try JSONEncoder().encode(
+            TranscriptionSettingsSnapshot(settings: Settings())
+        )
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        object.removeValue(forKey: "semanticEditingPipelineVersion")
+        let legacyData = try JSONSerialization.data(withJSONObject: object)
+        let decoded = try JSONDecoder().decode(
+            TranscriptionSettingsSnapshot.self,
+            from: legacyData
+        )
+        var current = Settings()
+        current.semanticEditingPipelineVersion = .v5
+
+        XCTAssertEqual(
+            decoded.restoringSettings(current: current).semanticEditingPipelineVersion,
+            .v5
+        )
+    }
+
+    func testCurrentRegenerationChoiceIsFrozenBeforeQueueExecution() throws {
+        var original = Settings()
+        original.selectedLanguage = "fr"
+        original.selectedEngine = "whisper"
+        original.whisperModelPath = "/models/original.bin"
+
+        var selectedCurrent = Settings()
+        selectedCurrent.selectedLanguage = "de"
+        selectedCurrent.selectedEngine = "fluidaudio"
+        selectedCurrent.fluidAudioModelVersion = "v3"
+
+        let recording = makeRecording(
+            settingsSnapshot: try JSONEncoder().encode(
+                TranscriptionSettingsSnapshot(settings: original)
+            )
+        )
+        let selectedSnapshot = recording.settingsSnapshotForRegeneration(
+            policy: .current,
+            currentSettings: selectedCurrent
+        )
+
+        var queuedRecording = recording
+        queuedRecording.settingsSnapshot = try JSONEncoder().encode(selectedSnapshot)
+        var settingsAtExecution = Settings()
+        settingsAtExecution.selectedLanguage = "ja"
+        settingsAtExecution.selectedEngine = "whisper"
+        settingsAtExecution.whisperModelPath = "/models/later.bin"
+        let applied = queuedRecording.settingsForTranscription(
+            currentSettings: settingsAtExecution
+        )
+
+        XCTAssertEqual(applied.selectedLanguage, "de")
+        XCTAssertEqual(applied.selectedEngine, "fluidaudio")
+        XCTAssertEqual(applied.fluidAudioModelVersion, "v3")
+    }
+
+    func testOriginalRegenerationChoiceUsesPersistedAttribution() throws {
+        var original = Settings()
+        original.selectedLanguage = "fr"
+        original.semanticEditingMode = .prompt
+        original.semanticEditingGlossary = ["FinePhrase"]
+
+        var current = Settings()
+        current.selectedLanguage = "de"
+        current.semanticEditingMode = .general
+
+        let recording = makeRecording(
+            settingsSnapshot: try JSONEncoder().encode(
+                TranscriptionSettingsSnapshot(settings: original)
+            )
+        )
+        let selected = recording.settingsSnapshotForRegeneration(
+            policy: .original,
+            currentSettings: current
+        )
+
+        XCTAssertEqual(selected, TranscriptionSettingsSnapshot(settings: original))
+    }
+
+    @MainActor
+    func testRegenerationPersistsSettingsActuallyUsedByHistory() async throws {
+        let store = try RecordingStore(databaseQueue: DatabaseQueue())
+        var original = Settings()
+        original.selectedLanguage = "fr"
+        var selectedCurrent = Settings()
+        selectedCurrent.selectedLanguage = "de"
+        selectedCurrent.semanticEditingMode = .prompt
+        selectedCurrent.semanticEditingGlossary = ["MinHash"]
+
+        let recording = makeRecording(
+            settingsSnapshot: try JSONEncoder().encode(
+                TranscriptionSettingsSnapshot(settings: original)
+            )
+        )
+        try await store.addRecordingSync(recording)
+        let selectedSnapshot = recording.settingsSnapshotForRegeneration(
+            policy: .current,
+            currentSettings: selectedCurrent
+        )
+
+        let prepared = try await store.prepareRecordingForRegeneration(
+            recording.id,
+            expectedRevision: recording.revision,
+            settingsSnapshot: selectedSnapshot
+        )
+        XCTAssertEqual(prepared.originalSettingsSnapshot, selectedSnapshot)
+        XCTAssertEqual(prepared.status, .pending)
+        XCTAssertTrue(prepared.isRegeneration)
+
+        let completed = try await store.transitionRecording(
+            recording.id,
+            expectedStatuses: [.pending],
+            status: .completed,
+            progress: 1,
+            transcription: "Regenerated text",
+            isRegeneration: false
+        )
+        XCTAssertEqual(completed.originalSettingsSnapshot, selectedSnapshot)
+        XCTAssertEqual(
+            completed.settingsForTranscription(currentSettings: Settings()).selectedLanguage,
+            "de"
+        )
+
+        let recordings = try await store.fetchAllRecordings()
+        let persisted = try XCTUnwrap(recordings.first { $0.id == recording.id })
+        XCTAssertEqual(persisted.originalSettingsSnapshot, selectedSnapshot)
+        XCTAssertEqual(persisted.transcription, "Regenerated text")
+    }
+
+    func testLegacyRegenerationWithoutSnapshotCapturesCurrentSettings() {
+        var current = Settings()
+        current.selectedLanguage = "es"
+        let recording = makeRecording(settingsSnapshot: nil)
+
+        XCTAssertEqual(
+            recording.settingsSnapshotForRegeneration(
+                policy: .original,
+                currentSettings: current
+            ),
+            TranscriptionSettingsSnapshot(settings: current)
+        )
+    }
+
+    func testPersistedPurposeDefaultsLegacyRowsToFileImport() {
+        XCTAssertEqual(TranscriptionPurpose(persistedValue: "dictation"), .dictation)
+        XCTAssertEqual(TranscriptionPurpose(persistedValue: "fileImport"), .fileImport)
+        XCTAssertEqual(TranscriptionPurpose(persistedValue: nil), .fileImport)
+    }
+
+    func testCanceledStatusRoundTrips() throws {
+        let data = try JSONEncoder().encode(RecordingStatus.canceled)
+        XCTAssertEqual(try JSONDecoder().decode(RecordingStatus.self, from: data), .canceled)
+    }
+
+    func testCanceledIsNotALegalLifecycleSource() {
+        for destination in RecordingStatus.allowedSources(for: .transcribing) {
+            XCTAssertNotEqual(destination, .canceled)
+        }
+        XCTAssertFalse(
+            RecordingStatus.allowedSources(for: .completed).contains(.canceled)
+        )
+        XCTAssertFalse(
+            RecordingStatus.allowedSources(for: .failed).contains(.canceled)
+        )
+    }
+
+    func testCancellationCommitFailureCannotPublishCanceledTerminal() async {
+        var producerWasAwaited = false
+        var persistenceAttempts = 0
+        var publishedCanceledTerminal = false
+
+        do {
+            let resolution = try await RecordingCancellationGate.resolve(
+                persist: {
+                    persistenceAttempts += 1
+                    throw StubCancellationPersistenceError.unavailable
+                },
+                waitForProducer: {
+                    producerWasAwaited = true
+                }
+            )
+            publishedCanceledTerminal = resolution.permitsCanceledTerminal
+            XCTFail("Persistence failure must escape the cancellation gate")
+        } catch StubCancellationPersistenceError.unavailable {
+            // Expected: the coordinator maps this to a failed terminal event.
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertTrue(producerWasAwaited)
+        XCTAssertEqual(persistenceAttempts, 1)
+        XCTAssertFalse(publishedCanceledTerminal)
+    }
+
+    private func makeRecording(settingsSnapshot: Data?) -> Recording {
+        let id = UUID()
+        return Recording(
+            id: id,
+            timestamp: Date(),
+            fileName: Recording.fileName(for: id),
+            transcription: "Original text",
+            duration: 1,
+            status: .completed,
+            progress: 1,
+            sourceFileURL: "/tmp/source.wav",
+            transcriptionPurpose: TranscriptionPurpose.dictation.persistedValue,
+            settingsSnapshot: settingsSnapshot
+        )
     }
 }
 

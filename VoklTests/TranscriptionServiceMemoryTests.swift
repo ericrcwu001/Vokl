@@ -7,6 +7,7 @@ private actor EngineLifecycleProbe {
         let initialized: Int
         let transcribed: Int
         let released: Int
+        let configurations: [TranscriptionEngineConfiguration]
     }
 
     private let initializationDelayNanoseconds: UInt64
@@ -14,13 +15,17 @@ private actor EngineLifecycleProbe {
     private var initialized = 0
     private var transcribed = 0
     private var released = 0
+    private var configurations: [TranscriptionEngineConfiguration] = []
 
     init(initializationDelayNanoseconds: UInt64 = 0) {
         self.initializationDelayNanoseconds = initializationDelayNanoseconds
     }
 
-    func makeEngine() -> ProbeTranscriptionEngine {
+    func makeEngine(
+        configuration: TranscriptionEngineConfiguration
+    ) -> ProbeTranscriptionEngine {
         created += 1
+        configurations.append(configuration)
         return ProbeTranscriptionEngine(probe: self)
     }
 
@@ -44,7 +49,8 @@ private actor EngineLifecycleProbe {
             created: created,
             initialized: initialized,
             transcribed: transcribed,
-            released: released
+            released: released,
+            configurations: configurations
         )
     }
 }
@@ -181,14 +187,45 @@ final class TranscriptionServiceMemoryTests: XCTestCase {
         XCTAssertTrue(allReleased)
     }
 
+    func testTranscriptionRequestLoadsItsCapturedEngineAndModel() async throws {
+        let probe = EngineLifecycleProbe()
+        let service = makeService(probe: probe)
+        var prepared = Settings()
+        prepared.selectedEngine = "fluidaudio"
+        prepared.fluidAudioModelVersion = "v3"
+        service.prepareForRecording(settings: prepared)
+        let preparedEngineLoaded = await waitUntil { service.hasLoadedEngine }
+        XCTAssertTrue(preparedEngineLoaded)
+
+        var restored = Settings()
+        restored.selectedEngine = "whisper"
+        restored.whisperModelPath = "/models/recorded-whisper.bin"
+        restored.semanticEditingEnabled = false
+        restored.removeFillerWords = false
+        _ = try await service.transcribeAudio(
+            url: FileManager.default.temporaryDirectory
+                .appendingPathComponent("captured-engine-test.wav"),
+            settings: restored,
+            purpose: .fileImport
+        )
+
+        let snapshot = await probe.snapshot()
+        XCTAssertEqual(snapshot.configurations.map(\.identifier), ["fluidaudio", "whisper"])
+        XCTAssertEqual(
+            snapshot.configurations.last?.whisperModelPath,
+            "/models/recorded-whisper.bin"
+        )
+        XCTAssertEqual(snapshot.released, 1)
+    }
+
     private func makeService(
         probe: EngineLifecycleProbe,
         idleUnloadNanoseconds: UInt64 = 5_000_000_000
     ) -> TranscriptionService {
         TranscriptionService(
             idleUnloadNanoseconds: idleUnloadNanoseconds,
-            engineFactory: { _ in
-                await probe.makeEngine()
+            engineFactory: { configuration in
+                await probe.makeEngine(configuration: configuration)
             }
         )
     }

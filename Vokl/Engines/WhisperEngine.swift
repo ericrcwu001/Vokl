@@ -40,6 +40,8 @@ private final class AudioConverterInputState: @unchecked Sendable {
 
 class WhisperEngine: TranscriptionEngine {
     var engineName: String { "Whisper" }
+
+    private let configuredModelPath: String?
     
     private var context: MyWhisperContext?
     private let inferenceLock = NSLock()
@@ -53,9 +55,15 @@ class WhisperEngine: TranscriptionEngine {
     var isModelLoaded: Bool {
         context != nil
     }
+
+    init(modelPath: String? = nil) {
+        self.configuredModelPath = modelPath
+    }
     
     func initialize() async throws {
-        let modelPath = AppPreferences.shared.selectedWhisperModelPath ?? AppPreferences.shared.selectedModelPath
+        let modelPath = configuredModelPath
+            ?? AppPreferences.shared.selectedWhisperModelPath
+            ?? AppPreferences.shared.selectedModelPath
         guard let modelPath = modelPath else {
             throw TranscriptionError.contextInitializationFailed
         }
@@ -236,6 +244,10 @@ class WhisperEngine: TranscriptionEngine {
         } else if settings.selectedLanguage != "auto" {
             outputLanguageCode = settings.selectedLanguage
             localeProvenance = .explicit
+        } else if context.fullLangId >= 0,
+                  let detected = MyWhisperContext.langStr(id: context.fullLangId) {
+            outputLanguageCode = detected
+            localeProvenance = .engineKnown
         } else {
             outputLanguageCode = nil
             localeProvenance = .unknown
